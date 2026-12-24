@@ -1,4 +1,13 @@
 databasePath:str = 'mse_tracker.db'
+geminiModelName:str = 'gemini-flash-lite-latest'
+geminiFallbackModels:list[str] = [
+    'gemini-flash-lite-latest',
+    'gemini-3.5-flash-lite',
+    'gemini-3-flash-preview',
+    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash',
+    'gemini-flash-latest',
+]
 feeRate:float = 0.02
 monthlyBudgetMvr:float = 5000.00
 mseBandLimit:float = 0.10

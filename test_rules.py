@@ -1,5 +1,5 @@
 import os, tempfile
-import config, database, main, rules
+import config, database, main, notifier, rules
 
 sampleTradingDate:str = '2026-12-24'
 nextTradingDate:str = '2026-12-27'
@@ -105,9 +105,26 @@ def VerifyExhaustionRadarSummaryAndBuyPower(testDatabasePath:str) -> None:
     def CaptureSend(channelId:str, embedPayload:dict[str, object]) -> None:
         capturedMessages.append((channelId, embedPayload))
 
+    def FakeNoKeyGenerator(promptText:str) -> str | None:
+        if 'STO' not in promptText or 'MVR 5,000.00' not in promptText:
+            raise AssertionError("Expected Gemini prompt to include STO and MVR 5,000.00 budget context.")
+        return None
+
+    def FakeGeminiGenerator(promptText:str) -> str | None:
+        if 'Market Pulse' not in promptText:
+            raise AssertionError("Expected structured section instructions in Gemini prompt.")
+        return "**Market Pulse**\nATM led gains while BML led share volume.\n\n**Portfolio & Ladder Check**\nSTO sits in the exhaustion zone."
+
+    def FailingGeminiGenerator(promptText:str) -> str | None:
+        if promptText == '':
+            return None
+        raise notifier.GeminiGenerationError("Simulated Gemini quota error.")
+
     exhaustionSnapshots:list[dict[str, float | str]] = UpdateSnapshotRow(BuildBaseSnapshots(), 'STO', 5450.00, 4.50)
     exhaustionSnapshots = UpdateSnapshotRow(exhaustionSnapshots, 'ATM', 93.29, 21.95)
-    endOfDayCounts:dict[str, int] = main.ProcessMarketSnapshots(exhaustionSnapshots, sampleTradingDate, True, CaptureSend, testDatabasePath)
+    endOfDayCounts:dict[str, int] = main.ProcessMarketSnapshots(exhaustionSnapshots, sampleTradingDate, True, CaptureSend, testDatabasePath, FakeNoKeyGenerator)
+    if endOfDayCounts['aiSummary'] != 0 or database.HasSentAlert(sampleTradingDate, 'ALL', 'ai_daily_summary', testDatabasePath):
+        raise AssertionError("Expected AI summary to be skipped without marking sent when API key is missing.")
     if not database.HasSentAlert(sampleTradingDate, 'STO', 'partial_trim_alert', testDatabasePath):
         raise AssertionError("Expected partial_trim_alert for STO at +109% gain on 1-day stall.")
     if not database.HasSentAlert(sampleTradingDate, 'ATM', 'market_radar', testDatabasePath):
@@ -115,11 +132,19 @@ def VerifyExhaustionRadarSummaryAndBuyPower(testDatabasePath:str) -> None:
     if endOfDayCounts['dailySummary'] != 1 or not database.HasSentAlert(sampleTradingDate, 'ALL', 'daily_summary', testDatabasePath):
         raise AssertionError("Expected daily_summary sent and deduplicated as ('ALL', 'daily_summary').")
     capturedMessages.clear()
-    repeatEndOfDayCounts:dict[str, int] = main.ProcessMarketSnapshots(exhaustionSnapshots, sampleTradingDate, True, CaptureSend, testDatabasePath)
-    if repeatEndOfDayCounts['companyPosts'] != 0 or repeatEndOfDayCounts['actionAlerts'] != 0 or repeatEndOfDayCounts['dailySummary'] != 0:
-        raise AssertionError(f"Expected 0 duplicate EOD posts/alerts/summaries on repeat EOD run, got: {repeatEndOfDayCounts}")
+    failedGeminiCounts:dict[str, int] = main.ProcessMarketSnapshots(exhaustionSnapshots, sampleTradingDate, True, CaptureSend, testDatabasePath, FailingGeminiGenerator)
+    if failedGeminiCounts['aiSummary'] != 0 or database.HasSentAlert(sampleTradingDate, 'ALL', 'ai_daily_summary', testDatabasePath):
+        raise AssertionError("Expected failing Gemini request to degrade gracefully without marking ai_daily_summary sent.")
+    repeatEndOfDayCounts:dict[str, int] = main.ProcessMarketSnapshots(exhaustionSnapshots, sampleTradingDate, True, CaptureSend, testDatabasePath, FakeGeminiGenerator)
+    if repeatEndOfDayCounts['companyPosts'] != 0 or repeatEndOfDayCounts['actionAlerts'] != 0 or repeatEndOfDayCounts['dailySummary'] != 0 or repeatEndOfDayCounts['aiSummary'] != 1:
+        raise AssertionError(f"Expected only AI summary on retry after key configured, got: {repeatEndOfDayCounts}")
+    if len(capturedMessages) != 1 or capturedMessages[0][0] != config.channelIds['MAIN']:
+        raise AssertionError("Expected AI summary embed posted to MAIN channel.")
+    secondRepeatCounts:dict[str, int] = main.ProcessMarketSnapshots(exhaustionSnapshots, sampleTradingDate, True, CaptureSend, testDatabasePath, FakeGeminiGenerator)
+    if secondRepeatCounts['aiSummary'] != 0:
+        raise AssertionError("Expected AI summary deduplicated on subsequent same-day run.")
     dayTwoSnapshots:list[dict[str, float | str]] = UpdateSnapshotRow(exhaustionSnapshots, 'STO', 5400.00, -0.92)
-    main.ProcessMarketSnapshots(dayTwoSnapshots, nextTradingDate, True, CaptureSend, testDatabasePath)
+    main.ProcessMarketSnapshots(dayTwoSnapshots, nextTradingDate, True, CaptureSend, testDatabasePath, FakeGeminiGenerator)
     if not database.HasSentAlert(nextTradingDate, 'STO', 'ladder_exit_alert', testDatabasePath):
         raise AssertionError("Expected ladder_exit_alert for STO on 2 consecutive stalled/down closes.")
 

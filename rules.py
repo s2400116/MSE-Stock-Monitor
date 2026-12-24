@@ -7,11 +7,14 @@ marketRadarThreshold:float = 8.0
 endOfDayCompanyAlertKey:str = 'eod_company_post'
 dailySummarySymbol:str = 'ALL'
 dailySummaryAlertKey:str = 'daily_summary'
+geminiSummaryAlertKey:str = 'ai_daily_summary'
+maximumEmbedDescriptionLength:int = 3900
 embedColorPositive:int = 1483594
 embedColorNegative:int = 14427686
 embedColorNeutral:int = 2450411
 embedColorAlert:int = 14251782
 embedColorSummary:int = 5195493
+embedColorGeminiSummary:int = 9662683
 
 
 def CalculateBuyPower(cashMvr:float, sharePrice:float, feeRate:float = 0.02) -> int:
@@ -290,3 +293,87 @@ def EvaluateDailySummary(marketSnapshots:list[dict[str, float | str]], tradingDa
         'embed': BuildDailySummaryEmbed(marketSnapshots, tradingDate),
     }
     return summaryAction
+
+
+def ShouldSendGeminiSummary(tradingDate:str, isAfterClose:bool, forceSummary:bool = False, targetDatabasePath:str = database.databasePath) -> bool:
+    if not isAfterClose and not forceSummary:
+        return False
+    return not database.HasSentAlert(tradingDate, dailySummarySymbol, geminiSummaryAlertKey, targetDatabasePath)
+
+
+def BuildGeminiSummaryPrompt(marketSnapshots:list[dict[str, float | str]], tradingDate:str, targetDatabasePath:str = database.databasePath) -> str:
+    marketLines:list[str] = []
+    portfolioLines:list[str] = []
+    watchlistLines:list[str] = []
+    totalPortfolioValue:float = 0.0
+    snapshotRow:dict[str, float | str]
+    for snapshotRow in marketSnapshots:
+        symbolText:str = str(snapshotRow['symbol'])
+        lastPrice:float = float(snapshotRow['lastPrice'])
+        percentChange:float = float(snapshotRow['pctChange'])
+        volumeCount:int = int(round(float(snapshotRow['volume'])))
+        bestBid:float = float(snapshotRow['bestBid'])
+        bestAsk:float = float(snapshotRow['bestAsk'])
+        orderBand:tuple[float, float] = CalculateOrderBand(lastPrice)
+        affordableShares:int = CalculateBuyPower(config.monthlyBudgetMvr, lastPrice, config.feeRate)
+        previousClose:dict[str, str | float] | None = FindPreviousTradingClose(symbolText, tradingDate, targetDatabasePath)
+        previousNote:str = "no prior close logged"
+        if previousClose is not None:
+            previousDateText:str = str(previousClose['tradingDate'])
+            previousPriceValue:float = float(previousClose['closePrice'])
+            previousNote = f"prior close MVR {previousPriceValue:,.2f} on {previousDateText}"
+        marketLines.append(
+            f"- {symbolText}: Last MVR {lastPrice:,.2f} ({FormatSignedPercent(percentChange)}), Vol {volumeCount:,}, "
+            f"Bid {FormatBidOrAsk(bestBid)} / Ask {FormatBidOrAsk(bestAsk)}, "
+            f"±10% Band MVR {orderBand[0]:,.2f}–{orderBand[1]:,.2f}, "
+            f"BuyPower(MVR {config.monthlyBudgetMvr:,.2f})={affordableShares} shares, {previousNote}"
+        )
+        stockSetting:dict[str, float] = config.stockConfigs.get(symbolText, {'baselinePrice': 0.0, 'ownedShares': 0.0})
+        baselinePrice:float = stockSetting['baselinePrice']
+        ownedShares:float = stockSetting['ownedShares']
+        if ownedShares > 0.0:
+            holdingValue:float = round(ownedShares * lastPrice, 2)
+            totalPortfolioValue = round(totalPortfolioValue + holdingValue, 2)
+            gainPercent:float = ((lastPrice - baselinePrice) / baselinePrice * 100.0) if baselinePrice > 0.0 else 0.0
+            tierTargetsText:str = BuildLadderGapText(lastPrice, baselinePrice, ownedShares).replace('\n', '; ')
+            portfolioLines.append(
+                f"- {symbolText}: {ownedShares:g} shares, Baseline MVR {baselinePrice:,.2f}, "
+                f"Current Value MVR {holdingValue:,.2f} ({gainPercent:+.2f}% vs baseline), Remaining Ladder: {tierTargetsText}"
+            )
+        else:
+            baselineDiffText:str = "no baseline"
+            if baselinePrice > 0.0:
+                baselineDeltaPercent:float = (lastPrice - baselinePrice) / baselinePrice * 100.0
+                baselineDiffText = f"Baseline MVR {baselinePrice:,.2f} ({baselineDeltaPercent:+.2f}% vs baseline)"
+            watchlistLines.append(f"- {symbolText}: {baselineDiffText}, Affordable={affordableShares} shares")
+    joinedMarket:str = '\n'.join(marketLines)
+    joinedPortfolio:str = '\n'.join(portfolioLines) if len(portfolioLines) > 0 else "- None"
+    joinedWatchlist:str = '\n'.join(watchlistLines) if len(watchlistLines) > 0 else "- None"
+    promptText:str = (
+        f"You are an equity analyst covering the Maldives Stock Exchange (MSE) for a personal investor on {tradingDate}.\n"
+        f"Exchange constraints: ±10% daily order price band around last traded price, {config.feeRate * 100.0:.0f}% brokerage fee, "
+        f"and MVR {config.monthlyBudgetMvr:,.2f} monthly buying budget.\n"
+        f"Total current portfolio market value: MVR {totalPortfolioValue:,.2f}.\n\n"
+        f"Market Snapshot (all 9 MSE equities):\n{joinedMarket}\n\n"
+        f"Owned Holdings & Sell Ladder (1.50x / 1.75x / 2.00x):\n{joinedPortfolio}\n\n"
+        f"Unowned Watchlist:\n{joinedWatchlist}\n\n"
+        f"Write a concise, high-signal Discord summary under 1,400 characters using plain Discord markdown with three short bold sections:\n"
+        f"1) **Market Pulse** (standout movers, traded volume, and bid/ask liquidity)\n"
+        f"2) **Portfolio & Ladder Check** (status of owned positions, proximity to ±10% band unlocks or momentum stalls)\n"
+        f"3) **Watchlist & MVR 5,000 Budget** (notable discounts vs baseline and fee-adjusted buying power)\n"
+        f"Use only the numbers provided above and skip greetings or disclaimers."
+    )
+    return promptText
+
+
+def BuildGeminiSummaryEmbed(summaryText:str, tradingDate:str) -> dict[str, object]:
+    cleanedSummary:str = summaryText.strip()
+    if len(cleanedSummary) > maximumEmbedDescriptionLength:
+        cleanedSummary = f"{cleanedSummary[:maximumEmbedDescriptionLength - 3]}..."
+    embedPayload:dict[str, object] = {
+        'title': f"MSE AI Market Summary — {tradingDate}",
+        'description': cleanedSummary,
+        'color': embedColorGeminiSummary,
+        'footer': {'text': f"Trading Date: {tradingDate} • Powered by Google Gemini"},
+    }
+    return embedPayload
