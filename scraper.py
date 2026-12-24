@@ -93,8 +93,8 @@ def ParseEquityOrderBookTable(documentSoup:bs4.BeautifulSoup) -> dict[str, dict[
     actualHeaders:list[str] = ExtractTableHeaders(tableTag, 'EquityOrderBook')
     if actualHeaders[:4] != expectedOrderBookHeaders:
         raise ScraperLayoutError(f"Unexpected EquityOrderBook table headers: {actualHeaders}")
-    bidsBySymbol:dict[str, list[float]] = {}
-    asksBySymbol:dict[str, list[float]] = {}
+    bidsBySymbol:dict[str, list[tuple[float, float]]] = {}
+    asksBySymbol:dict[str, list[tuple[float, float]]] = {}
     dataRows:list[bs4.Tag] = tableTag.find_all('tr', class_='record')
     rowTag:bs4.Tag
     for rowTag in dataRows:
@@ -103,24 +103,44 @@ def ParseEquityOrderBookTable(documentSoup:bs4.BeautifulSoup) -> dict[str, dict[
             raise ScraperLayoutError("Malformed row in EquityOrderBook table with fewer than 4 columns.")
         symbolText:str = cellTags[0].get_text(strip=True).upper()
         orderTypeText:str = cellTags[1].get_text(strip=True).upper()
+        orderQuantity:float = ParseFloatValue(cellTags[2].get_text(strip=True), 'orderQuantity')
         orderPrice:float = ParseFloatValue(cellTags[3].get_text(strip=True), 'orderPrice')
         if orderTypeText == 'BUY':
-            bidsBySymbol.setdefault(symbolText, []).append(orderPrice)
+            bidsBySymbol.setdefault(symbolText, []).append((orderPrice, orderQuantity))
         elif orderTypeText == 'SELL':
-            asksBySymbol.setdefault(symbolText, []).append(orderPrice)
+            asksBySymbol.setdefault(symbolText, []).append((orderPrice, orderQuantity))
         else:
             raise ScraperLayoutError(f"Unexpected order type {orderTypeText} in EquityOrderBook table.")
     orderBookSummary:dict[str, dict[str, float]] = {}
     expectedSymbols:list[str] = list(config.stockConfigs.keys())
     expectedSymbol:str
     for expectedSymbol in expectedSymbols:
-        symbolBids:list[float] = bidsBySymbol.get(expectedSymbol, [])
-        symbolAsks:list[float] = asksBySymbol.get(expectedSymbol, [])
-        bestBid:float = max(symbolBids) if len(symbolBids) > 0 else 0.0
-        bestAsk:float = min(symbolAsks) if len(symbolAsks) > 0 else 0.0
+        symbolBids:list[tuple[float, float]] = bidsBySymbol.get(expectedSymbol, [])
+        symbolAsks:list[tuple[float, float]] = asksBySymbol.get(expectedSymbol, [])
+        bestBid:float = 0.0
+        bestBidQuantity:float = 0.0
+        orderPair:tuple[float, float]
+        for orderPair in symbolBids:
+            if orderPair[0] > bestBid:
+                bestBid = orderPair[0]
+        if bestBid > 0.0:
+            for orderPair in symbolBids:
+                if round(orderPair[0], 4) == round(bestBid, 4):
+                    bestBidQuantity = bestBidQuantity + orderPair[1]
+        bestAsk:float = 0.0
+        bestAskQuantity:float = 0.0
+        for orderPair in symbolAsks:
+            if bestAsk == 0.0 or (orderPair[0] > 0.0 and orderPair[0] < bestAsk):
+                bestAsk = orderPair[0]
+        if bestAsk > 0.0:
+            for orderPair in symbolAsks:
+                if round(orderPair[0], 4) == round(bestAsk, 4):
+                    bestAskQuantity = bestAskQuantity + orderPair[1]
         orderBookSummary[expectedSymbol] = {
             'bestBid': bestBid,
             'bestAsk': bestAsk,
+            'bestBidQuantity': bestBidQuantity,
+            'bestAskQuantity': bestAskQuantity,
         }
     return orderBookSummary
 
@@ -195,6 +215,8 @@ def ScrapeMarketData() -> list[dict[str, float | str]]:
                 'volume': volumeValue,
                 'bestBid': orderBookEntry['bestBid'],
                 'bestAsk': orderBookEntry['bestAsk'],
+                'bestBidQuantity': orderBookEntry['bestBidQuantity'],
+                'bestAskQuantity': orderBookEntry['bestAskQuantity'],
             }
             marketSnapshots.append(snapshotRow)
         return marketSnapshots

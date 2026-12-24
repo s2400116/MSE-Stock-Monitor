@@ -8,7 +8,9 @@ endOfDayCompanyAlertKey:str = 'eod_company_post'
 dailySummarySymbol:str = 'ALL'
 dailySummaryAlertKey:str = 'daily_summary'
 geminiSummaryAlertKey:str = 'ai_daily_summary'
+scraperErrorAlertKey:str = 'scraper_layout_error'
 maximumEmbedDescriptionLength:int = 3900
+defaultTrendHistoryDays:int = 5
 embedColorPositive:int = 1483594
 embedColorNegative:int = 14427686
 embedColorNeutral:int = 2450411
@@ -31,9 +33,12 @@ def CalculateOrderBand(lastPrice:float) -> tuple[float, float]:
     return (lowerBand, upperBand)
 
 
-def FormatBidOrAsk(priceValue:float) -> str:
+def FormatBidOrAsk(priceValue:float, quantityValue:float = 0.0) -> str:
     if priceValue <= 0.0:
         return "N/A"
+    quantityCount:int = int(round(quantityValue))
+    if quantityCount > 0:
+        return f"MVR {priceValue:,.2f} ({quantityCount:,} shares)"
     return f"MVR {priceValue:,.2f}"
 
 
@@ -66,6 +71,8 @@ def BuildCompanyEmbed(snapshotRow:dict[str, float | str], tradingDate:str, isEnd
     volumeCount:int = int(round(float(snapshotRow['volume'])))
     bestBid:float = float(snapshotRow['bestBid'])
     bestAsk:float = float(snapshotRow['bestAsk'])
+    bestBidQuantity:float = float(snapshotRow.get('bestBidQuantity', 0.0))
+    bestAskQuantity:float = float(snapshotRow.get('bestAskQuantity', 0.0))
     orderBand:tuple[float, float] = CalculateOrderBand(lastPrice)
     lowerBand:float = orderBand[0]
     upperBand:float = orderBand[1]
@@ -75,8 +82,8 @@ def BuildCompanyEmbed(snapshotRow:dict[str, float | str], tradingDate:str, isEnd
     elif percentChange < 0.0:
         embedColor = embedColorNegative
     titleText:str = f"{symbolText} — End-of-Day Close" if isEndOfDay else f"{symbolText} — Market Update"
-    bidDisplay:str = FormatBidOrAsk(bestBid)
-    askDisplay:str = FormatBidOrAsk(bestAsk)
+    bidDisplay:str = FormatBidOrAsk(bestBid, bestBidQuantity)
+    askDisplay:str = FormatBidOrAsk(bestAsk, bestAskQuantity)
     embedFields:list[dict[str, object]] = [
         {'name': "Last Price", 'value': f"MVR {lastPrice:,.2f}", 'inline': True},
         {'name': "Daily % Change", 'value': FormatSignedPercent(percentChange), 'inline': True},
@@ -130,13 +137,23 @@ def EvaluateCompanyUpdates(marketSnapshots:list[dict[str, float | str]], trading
     return pendingUpdates
 
 
-def FindPreviousTradingClose(symbolText:str, tradingDate:str, targetDatabasePath:str = database.databasePath) -> dict[str, str | float] | None:
-    recentCloses:list[dict[str, str | float]] = database.GetRecentDailyCloses(symbolText, 5, targetDatabasePath)
+def FindRecentPriorCloses(symbolText:str, tradingDate:str, maximumDays:int = defaultTrendHistoryDays, targetDatabasePath:str = database.databasePath) -> list[dict[str, str | float]]:
+    fetchedCloses:list[dict[str, str | float]] = database.GetRecentDailyCloses(symbolText, maximumDays + 2, targetDatabasePath)
+    priorCloses:list[dict[str, str | float]] = []
     closeRecord:dict[str, str | float]
-    for closeRecord in recentCloses:
+    for closeRecord in fetchedCloses:
         if str(closeRecord['tradingDate']) < tradingDate:
-            return closeRecord
-    return None
+            priorCloses.append(closeRecord)
+            if len(priorCloses) >= maximumDays:
+                break
+    return priorCloses
+
+
+def FindPreviousTradingClose(symbolText:str, tradingDate:str, targetDatabasePath:str = database.databasePath) -> dict[str, str | float] | None:
+    priorCloses:list[dict[str, str | float]] = FindRecentPriorCloses(symbolText, tradingDate, 1, targetDatabasePath)
+    if len(priorCloses) == 0:
+        return None
+    return priorCloses[0]
 
 
 def BuildActionAlertEmbed(titleText:str, descriptionText:str, tradingDate:str, embedColor:int = embedColorAlert) -> dict[str, object]:
@@ -145,6 +162,19 @@ def BuildActionAlertEmbed(titleText:str, descriptionText:str, tradingDate:str, e
         'description': descriptionText,
         'color': embedColor,
         'footer': {'text': f"Trading Date: {tradingDate} • MSE Immediate Action Alert"},
+    }
+    return embedPayload
+
+
+def BuildScraperErrorEmbed(errorMessage:str, tradingDate:str) -> dict[str, object]:
+    cleanedMessage:str = errorMessage.strip()
+    if len(cleanedMessage) > maximumEmbedDescriptionLength:
+        cleanedMessage = f"{cleanedMessage[:maximumEmbedDescriptionLength - 3]}..."
+    embedPayload:dict[str, object] = {
+        'title': f"MSE Scraper Alert — {tradingDate}",
+        'description': f"Failed to parse or reach stockexchange.mv/insights:\n{cleanedMessage}",
+        'color': embedColorNegative,
+        'footer': {'text': f"Trading Date: {tradingDate} • Deduplicated once per day"},
     }
     return embedPayload
 
@@ -184,45 +214,46 @@ def EvaluateImmediateAlerts(marketSnapshots:list[dict[str, float | str]], tradin
                         'tradingDate': tradingDate,
                         'embed': BuildActionAlertEmbed(tierTitle, tierDescription, tradingDate),
                     })
-            exhaustionTargetPrice:float = round(baselinePrice * (1.0 + exhaustionGainThreshold), 2)
-            previousClose:dict[str, str | float] | None = FindPreviousTradingClose(symbolText, tradingDate, targetDatabasePath)
-            previousReachedExhaustion:bool = previousClose is not None and float(previousClose['closePrice']) >= exhaustionTargetPrice
-            if lastPrice >= exhaustionTargetPrice or previousReachedExhaustion:
-                gainRatio:float = (lastPrice - baselinePrice) / baselinePrice
-                gainPercentDisplay:float = gainRatio * 100.0
-                hasPreviousStallOrDown:bool = previousClose is not None and float(previousClose['dailyPercentChange']) <= stallMaximumPercentChange
-                if hasPreviousStallOrDown and percentChange <= stallMaximumPercentChange:
-                    exitAlertKey:str = 'ladder_exit_alert'
-                    if not database.HasSentAlert(tradingDate, symbolText, exitAlertKey, targetDatabasePath):
-                        previousPercent:float = float(previousClose['dailyPercentChange']) if previousClose is not None else 0.0
-                        exitTitle:str = f"Momentum Exhaustion: {symbolText} Ladder Exit Alert"
-                        exitDescription:str = (
-                            f"{symbolText} reached the +109% exhaustion zone (current MVR {lastPrice:,.2f}, +{gainPercentDisplay:.2f}% vs baseline MVR {baselinePrice:,.2f}) "
-                            f"and logged 2 consecutive stalled/down closes ({FormatSignedPercent(previousPercent)}, {FormatSignedPercent(percentChange)})."
-                        )
-                        pendingAlerts.append({
-                            'symbol': symbolText,
-                            'channelKey': 'MAIN',
-                            'alertKey': exitAlertKey,
-                            'tradingDate': tradingDate,
-                            'embed': BuildActionAlertEmbed(exitTitle, exitDescription, tradingDate, embedColorNegative),
-                        })
-                elif lastPrice >= exhaustionTargetPrice and 0.0 < percentChange <= stallMaximumPercentChange:
-                    trimAlertKey:str = 'partial_trim_alert'
-                    if not database.HasSentAlert(tradingDate, symbolText, trimAlertKey, targetDatabasePath):
-                        trimTitle:str = f"Momentum Exhaustion: {symbolText} Partial Trim Alert"
-                        trimDescription:str = (
-                            f"{symbolText} is up +{gainPercentDisplay:.2f}% over baseline (MVR {lastPrice:,.2f} vs MVR {baselinePrice:,.2f}) "
-                            f"and stalled below the +10% band today ({FormatSignedPercent(percentChange)})."
-                        )
-                        pendingAlerts.append({
-                            'symbol': symbolText,
-                            'channelKey': 'MAIN',
-                            'alertKey': trimAlertKey,
-                            'tradingDate': tradingDate,
-                            'embed': BuildActionAlertEmbed(trimTitle, trimDescription, tradingDate),
-                        })
-        if abs(percentChange) >= marketRadarThreshold:
+            if volumeCount > 0:
+                exhaustionTargetPrice:float = round(baselinePrice * (1.0 + exhaustionGainThreshold), 2)
+                previousClose:dict[str, str | float] | None = FindPreviousTradingClose(symbolText, tradingDate, targetDatabasePath)
+                previousReachedExhaustion:bool = previousClose is not None and float(previousClose['closePrice']) >= exhaustionTargetPrice
+                if lastPrice >= exhaustionTargetPrice or previousReachedExhaustion:
+                    gainRatio:float = (lastPrice - baselinePrice) / baselinePrice
+                    gainPercentDisplay:float = gainRatio * 100.0
+                    hasPreviousStallOrDown:bool = previousClose is not None and float(previousClose['dailyPercentChange']) <= stallMaximumPercentChange
+                    if hasPreviousStallOrDown and percentChange <= stallMaximumPercentChange:
+                        exitAlertKey:str = 'ladder_exit_alert'
+                        if not database.HasSentAlert(tradingDate, symbolText, exitAlertKey, targetDatabasePath):
+                            previousPercent:float = float(previousClose['dailyPercentChange']) if previousClose is not None else 0.0
+                            exitTitle:str = f"Momentum Exhaustion: {symbolText} Ladder Exit Alert"
+                            exitDescription:str = (
+                                f"{symbolText} reached the +109% exhaustion zone (current MVR {lastPrice:,.2f}, +{gainPercentDisplay:.2f}% vs baseline MVR {baselinePrice:,.2f}) "
+                                f"and logged 2 consecutive stalled/down closes ({FormatSignedPercent(previousPercent)}, {FormatSignedPercent(percentChange)})."
+                            )
+                            pendingAlerts.append({
+                                'symbol': symbolText,
+                                'channelKey': 'MAIN',
+                                'alertKey': exitAlertKey,
+                                'tradingDate': tradingDate,
+                                'embed': BuildActionAlertEmbed(exitTitle, exitDescription, tradingDate, embedColorNegative),
+                            })
+                    elif lastPrice >= exhaustionTargetPrice and 0.0 < percentChange <= stallMaximumPercentChange:
+                        trimAlertKey:str = 'partial_trim_alert'
+                        if not database.HasSentAlert(tradingDate, symbolText, trimAlertKey, targetDatabasePath):
+                            trimTitle:str = f"Momentum Exhaustion: {symbolText} Partial Trim Alert"
+                            trimDescription:str = (
+                                f"{symbolText} is up +{gainPercentDisplay:.2f}% over baseline (MVR {lastPrice:,.2f} vs MVR {baselinePrice:,.2f}) "
+                                f"and stalled below the +10% band today ({FormatSignedPercent(percentChange)})."
+                            )
+                            pendingAlerts.append({
+                                'symbol': symbolText,
+                                'channelKey': 'MAIN',
+                                'alertKey': trimAlertKey,
+                                'tradingDate': tradingDate,
+                                'embed': BuildActionAlertEmbed(trimTitle, trimDescription, tradingDate),
+                            })
+        if volumeCount > 0 and abs(percentChange) >= marketRadarThreshold:
             radarAlertKey:str = 'market_radar'
             if not database.HasSentAlert(tradingDate, symbolText, radarAlertKey, targetDatabasePath):
                 radarColor:int = embedColorPositive if percentChange > 0.0 else embedColorNegative
@@ -280,8 +311,8 @@ def BuildDailySummaryEmbed(marketSnapshots:list[dict[str, float | str]], trading
     return embedPayload
 
 
-def EvaluateDailySummary(marketSnapshots:list[dict[str, float | str]], tradingDate:str, isAfterClose:bool, targetDatabasePath:str = database.databasePath) -> dict[str, object] | None:
-    if not isAfterClose:
+def EvaluateDailySummary(marketSnapshots:list[dict[str, float | str]], tradingDate:str, isAfterClose:bool, targetDatabasePath:str = database.databasePath, forceSummary:bool = False) -> dict[str, object] | None:
+    if not isAfterClose and not forceSummary:
         return None
     if database.HasSentAlert(tradingDate, dailySummarySymbol, dailySummaryAlertKey, targetDatabasePath):
         return None
@@ -301,6 +332,21 @@ def ShouldSendGeminiSummary(tradingDate:str, isAfterClose:bool, forceSummary:boo
     return not database.HasSentAlert(tradingDate, dailySummarySymbol, geminiSummaryAlertKey, targetDatabasePath)
 
 
+def FormatRecentCloseHistory(priorCloses:list[dict[str, str | float]]) -> str:
+    if len(priorCloses) == 0:
+        return "no prior closes logged"
+    chronologicalCloses:list[dict[str, str | float]] = list(reversed(priorCloses))
+    formattedEntries:list[str] = []
+    closeItem:dict[str, str | float]
+    for closeItem in chronologicalCloses:
+        closeDateText:str = str(closeItem['tradingDate'])
+        closePriceValue:float = float(closeItem['closePrice'])
+        closePercentValue:float = float(closeItem['dailyPercentChange'])
+        formattedEntries.append(f"{closeDateText}: MVR {closePriceValue:,.2f} ({FormatSignedPercent(closePercentValue)})")
+    joinedHistory:str = ', '.join(formattedEntries)
+    return f"recent {len(formattedEntries)}d closes [{joinedHistory}]"
+
+
 def BuildGeminiSummaryPrompt(marketSnapshots:list[dict[str, float | str]], tradingDate:str, targetDatabasePath:str = database.databasePath) -> str:
     marketLines:list[str] = []
     portfolioLines:list[str] = []
@@ -314,19 +360,17 @@ def BuildGeminiSummaryPrompt(marketSnapshots:list[dict[str, float | str]], tradi
         volumeCount:int = int(round(float(snapshotRow['volume'])))
         bestBid:float = float(snapshotRow['bestBid'])
         bestAsk:float = float(snapshotRow['bestAsk'])
+        bestBidQuantity:float = float(snapshotRow.get('bestBidQuantity', 0.0))
+        bestAskQuantity:float = float(snapshotRow.get('bestAskQuantity', 0.0))
         orderBand:tuple[float, float] = CalculateOrderBand(lastPrice)
         affordableShares:int = CalculateBuyPower(config.monthlyBudgetMvr, lastPrice, config.feeRate)
-        previousClose:dict[str, str | float] | None = FindPreviousTradingClose(symbolText, tradingDate, targetDatabasePath)
-        previousNote:str = "no prior close logged"
-        if previousClose is not None:
-            previousDateText:str = str(previousClose['tradingDate'])
-            previousPriceValue:float = float(previousClose['closePrice'])
-            previousNote = f"prior close MVR {previousPriceValue:,.2f} on {previousDateText}"
+        priorCloses:list[dict[str, str | float]] = FindRecentPriorCloses(symbolText, tradingDate, defaultTrendHistoryDays, targetDatabasePath)
+        historyNote:str = FormatRecentCloseHistory(priorCloses)
         marketLines.append(
             f"- {symbolText}: Last MVR {lastPrice:,.2f} ({FormatSignedPercent(percentChange)}), Vol {volumeCount:,}, "
-            f"Bid {FormatBidOrAsk(bestBid)} / Ask {FormatBidOrAsk(bestAsk)}, "
+            f"Bid {FormatBidOrAsk(bestBid, bestBidQuantity)} / Ask {FormatBidOrAsk(bestAsk, bestAskQuantity)}, "
             f"±10% Band MVR {orderBand[0]:,.2f}–{orderBand[1]:,.2f}, "
-            f"BuyPower(MVR {config.monthlyBudgetMvr:,.2f})={affordableShares} shares, {previousNote}"
+            f"BuyPower(MVR {config.monthlyBudgetMvr:,.2f})={affordableShares} shares, {historyNote}"
         )
         stockSetting:dict[str, float] = config.stockConfigs.get(symbolText, {'baselinePrice': 0.0, 'ownedShares': 0.0})
         baselinePrice:float = stockSetting['baselinePrice']
@@ -352,21 +396,21 @@ def BuildGeminiSummaryPrompt(marketSnapshots:list[dict[str, float | str]], tradi
     promptText:str = (
         f"You are an equity analyst covering the Maldives Stock Exchange (MSE) for a personal investor on {tradingDate}.\n"
         f"Exchange constraints: ±10% daily order price band around last traded price, {config.feeRate * 100.0:.0f}% brokerage fee, "
-        f"and MVR {config.monthlyBudgetMvr:,.2f} monthly buying budget.\n"
+        f"and MVR {config.monthlyBudgetMvr:,.2f} monthly buying budget. Note that Vol 0 means zero shares traded today (price/% change carried over).\n"
         f"Total current portfolio market value: MVR {totalPortfolioValue:,.2f}.\n\n"
-        f"Market Snapshot (all 9 MSE equities):\n{joinedMarket}\n\n"
+        f"Market Snapshot & Recent Close History (all 9 MSE equities):\n{joinedMarket}\n\n"
         f"Owned Holdings & Sell Ladder (1.50x / 1.75x / 2.00x):\n{joinedPortfolio}\n\n"
         f"Unowned Watchlist:\n{joinedWatchlist}\n\n"
         f"Write a concise, high-signal Discord summary under 1,400 characters using plain Discord markdown with three short bold sections:\n"
-        f"1) **Market Pulse** (standout movers, traded volume, and bid/ask liquidity)\n"
+        f"1) **Market Pulse** (true active movers with Vol > 0, order book bid/ask depth, and multi-day trend notes)\n"
         f"2) **Portfolio & Ladder Check** (status of owned positions, proximity to ±10% band unlocks or momentum stalls)\n"
-        f"3) **Watchlist & MVR 5,000 Budget** (notable discounts vs baseline and fee-adjusted buying power)\n"
+        f"3) **Watchlist & MVR 5,000 Budget** (notable discounts vs baseline, ask liquidity, and fee-adjusted buying power)\n"
         f"Use only the numbers provided above and skip greetings or disclaimers."
     )
     return promptText
 
 
-def BuildGeminiSummaryEmbed(summaryText:str, tradingDate:str) -> dict[str, object]:
+def BuildGeminiSummaryEmbed(summaryText:str, tradingDate:str, modelUsed:str = config.geminiModelName) -> dict[str, object]:
     cleanedSummary:str = summaryText.strip()
     if len(cleanedSummary) > maximumEmbedDescriptionLength:
         cleanedSummary = f"{cleanedSummary[:maximumEmbedDescriptionLength - 3]}..."
@@ -374,6 +418,6 @@ def BuildGeminiSummaryEmbed(summaryText:str, tradingDate:str) -> dict[str, objec
         'title': f"MSE AI Market Summary — {tradingDate}",
         'description': cleanedSummary,
         'color': embedColorGeminiSummary,
-        'footer': {'text': f"Trading Date: {tradingDate} • Powered by Google Gemini"},
+        'footer': {'text': f"Trading Date: {tradingDate} • Powered by Google Gemini ({modelUsed})"},
     }
     return embedPayload

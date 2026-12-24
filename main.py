@@ -23,7 +23,23 @@ def DryRunSendEmbed(channelId:str, embedPayload:dict[str, object]) -> None:
         print(f"{descriptionText}")
 
 
-def ProcessMarketSnapshots(marketSnapshots:list[dict[str, float | str]], tradingDate:str, isAfterClose:bool, sendEmbedCallback:collections.abc.Callable[[str, dict[str, object]], None] = notifier.SendChannelEmbed, targetDatabasePath:str = database.databasePath, generateSummaryCallback:collections.abc.Callable[[str], str | None] = notifier.GenerateGeminiSummary, forceGeminiSummary:bool = False, persistState:bool = True) -> dict[str, int]:
+def HandleScraperFailure(errorMessage:str, tradingDate:str, persistState:bool = True, sendEmbedCallback:collections.abc.Callable[[str, dict[str, object]], None] = notifier.SendChannelEmbed, targetDatabasePath:str = database.databasePath) -> bool:
+    database.InitializeDatabase(targetDatabasePath)
+    if database.HasSentAlert(tradingDate, rules.dailySummarySymbol, rules.scraperErrorAlertKey, targetDatabasePath):
+        return False
+    errorEmbed:dict[str, object] = rules.BuildScraperErrorEmbed(errorMessage, tradingDate)
+    mainChannelId:str = config.channelIds['MAIN']
+    try:
+        sendEmbedCallback(mainChannelId, errorEmbed)
+    except notifier.DiscordNotificationError as err:
+        print(f"Warning: Failed to send scraper error alert to Discord: {err}")
+        return False
+    if persistState:
+        database.RecordSentAlert(tradingDate, rules.dailySummarySymbol, rules.scraperErrorAlertKey, targetDatabasePath)
+    return True
+
+
+def ProcessMarketSnapshots(marketSnapshots:list[dict[str, float | str]], tradingDate:str, isAfterClose:bool, sendEmbedCallback:collections.abc.Callable[[str, dict[str, object]], None] = notifier.SendChannelEmbed, targetDatabasePath:str = database.databasePath, generateSummaryCallback:collections.abc.Callable[[str], tuple[str, str] | str | None] = notifier.GenerateGeminiSummaryWithModel, forceGeminiSummary:bool = False, persistState:bool = True, forceDailySummary:bool = False) -> dict[str, int]:
     database.InitializeDatabase(targetDatabasePath)
     snapshotRow:dict[str, float | str]
     if persistState:
@@ -32,7 +48,8 @@ def ProcessMarketSnapshots(marketSnapshots:list[dict[str, float | str]], trading
             lastPrice:float = float(snapshotRow['lastPrice'])
             percentChange:float = float(snapshotRow['pctChange'])
             volumeCount:int = int(round(float(snapshotRow['volume'])))
-            database.LogPrice(tradingDate, symbolText, lastPrice, percentChange, volumeCount, targetDatabasePath=targetDatabasePath)
+            database.LogPriceIfChanged(tradingDate, symbolText, lastPrice, percentChange, volumeCount, targetDatabasePath=targetDatabasePath)
+        database.PruneOldPriceLogs(database.defaultLogRetentionDays, tradingDate, targetDatabasePath)
     immediateAlerts:list[dict[str, object]] = rules.EvaluateImmediateAlerts(marketSnapshots, tradingDate, targetDatabasePath)
     if isAfterClose and persistState:
         for snapshotRow in marketSnapshots:
@@ -66,7 +83,7 @@ def ProcessMarketSnapshots(marketSnapshots:list[dict[str, float | str]], trading
             database.RecordSentAlert(tradingDate, alertSymbol, alertKey, targetDatabasePath)
         sentActionAlerts = sentActionAlerts + 1
     sentDailySummaries:int = 0
-    dailySummaryAction:dict[str, object] | None = rules.EvaluateDailySummary(marketSnapshots, tradingDate, isAfterClose, targetDatabasePath)
+    dailySummaryAction:dict[str, object] | None = rules.EvaluateDailySummary(marketSnapshots, tradingDate, isAfterClose, targetDatabasePath, forceDailySummary)
     if dailySummaryAction is not None:
         summaryEmbed:dict[str, object] = dict(dailySummaryAction['embed']) if isinstance(dailySummaryAction['embed'], dict) else {}
         sendEmbedCallback(mainChannelId, summaryEmbed)
@@ -76,13 +93,20 @@ def ProcessMarketSnapshots(marketSnapshots:list[dict[str, float | str]], trading
     sentGeminiSummaries:int = 0
     if rules.ShouldSendGeminiSummary(tradingDate, isAfterClose, forceGeminiSummary, targetDatabasePath):
         promptText:str = rules.BuildGeminiSummaryPrompt(marketSnapshots, tradingDate, targetDatabasePath)
-        generatedSummary:str | None = None
+        generationOutcome:tuple[str, str] | str | None = None
         try:
-            generatedSummary = generateSummaryCallback(promptText)
+            generationOutcome = generateSummaryCallback(promptText)
         except notifier.GeminiGenerationError as err:
             print(f"Warning: Gemini AI summary skipped due to error: {err}")
-        if generatedSummary is not None and generatedSummary.strip() != '':
-            geminiEmbed:dict[str, object] = rules.BuildGeminiSummaryEmbed(generatedSummary, tradingDate)
+        generatedSummary:str = ''
+        usedModelName:str = config.geminiModelName
+        if isinstance(generationOutcome, tuple):
+            generatedSummary = generationOutcome[0]
+            usedModelName = generationOutcome[1]
+        elif isinstance(generationOutcome, str):
+            generatedSummary = generationOutcome
+        if generatedSummary.strip() != '':
+            geminiEmbed:dict[str, object] = rules.BuildGeminiSummaryEmbed(generatedSummary, tradingDate, usedModelName)
             sendEmbedCallback(mainChannelId, geminiEmbed)
             if persistState:
                 database.RecordSentAlert(tradingDate, rules.dailySummarySymbol, rules.geminiSummaryAlertKey, targetDatabasePath)
@@ -99,12 +123,19 @@ def ProcessMarketSnapshots(marketSnapshots:list[dict[str, float | str]], trading
 def Main() -> None:
     isDryRun:bool = '--dry-run' in sys.argv
     forceGeminiSummary:bool = '--ai-now' in sys.argv
+    forceDailySummary:bool = '--summary-now' in sys.argv
     currentMoment:datetime.datetime = GetCurrentMaldivesTime()
     tradingDate:str = currentMoment.strftime('%Y-%m-%d')
     isAfterClose:bool = IsAfterTradingClose(currentMoment)
-    marketSnapshots:list[dict[str, float | str]] = scraper.ScrapeMarketData()
     activeSender:collections.abc.Callable[[str, dict[str, object]], None] = DryRunSendEmbed if isDryRun else notifier.SendChannelEmbed
-    cycleCounts:dict[str, int] = ProcessMarketSnapshots(marketSnapshots, tradingDate, isAfterClose, activeSender, config.databasePath, notifier.GenerateGeminiSummary, forceGeminiSummary, not isDryRun)
+    marketSnapshots:list[dict[str, float | str]] = []
+    try:
+        marketSnapshots = scraper.ScrapeMarketData()
+    except scraper.ScraperLayoutError as err:
+        print(f"Error: MSE scraper failed: {err}")
+        HandleScraperFailure(str(err), tradingDate, not isDryRun, activeSender, config.databasePath)
+        sys.exit(1)
+    cycleCounts:dict[str, int] = ProcessMarketSnapshots(marketSnapshots, tradingDate, isAfterClose, activeSender, config.databasePath, notifier.GenerateGeminiSummaryWithModel, forceGeminiSummary, not isDryRun, forceDailySummary)
     print(f"Completed MSE monitor cycle for {tradingDate}: companyPosts={cycleCounts['companyPosts']}, actionAlerts={cycleCounts['actionAlerts']}, dailySummary={cycleCounts['dailySummary']}, aiSummary={cycleCounts['aiSummary']}")
 
 

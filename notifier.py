@@ -127,7 +127,7 @@ def BuildGeminiModelCandidates(preferredModel:str, configuredFallbacks:list[str]
     return orderedModels
 
 
-def GenerateGeminiSummary(promptText:str, modelName:str = config.geminiModelName) -> str | None:
+def GenerateGeminiSummaryWithModel(promptText:str, modelName:str = config.geminiModelName) -> tuple[str, str] | None:
     apiKey:str = GetGeminiApiKey()
     if apiKey == '':
         return None
@@ -169,7 +169,8 @@ def GenerateGeminiSummary(promptText:str, modelName:str = config.geminiModelName
                     parsedBody:dict[str, object] = response.json()
                 except ValueError as err:
                     raise GeminiGenerationError(f"Invalid JSON received from Gemini model {candidateModel}.") from err
-                return ExtractGeminiText(parsedBody)
+                extractedText:str = ExtractGeminiText(parsedBody)
+                return (extractedText, candidateModel)
             lastErrorSummary = f"Gemini API error {response.status_code} on {candidateModel}: {response.text}"
             if response.status_code in retryableGeminiStatuses and attemptNumber < attemptsPerGeminiModel:
                 retryDelaySeconds:float = ExtractRetryAfterSeconds(response)
@@ -179,3 +180,10 @@ def GenerateGeminiSummary(promptText:str, modelName:str = config.geminiModelName
                 break
             raise GeminiGenerationError(lastErrorSummary)
     raise GeminiGenerationError(lastErrorSummary)
+
+
+def GenerateGeminiSummary(promptText:str, modelName:str = config.geminiModelName) -> str | None:
+    generationResult:tuple[str, str] | None = GenerateGeminiSummaryWithModel(promptText, modelName)
+    if generationResult is None:
+        return None
+    return generationResult[0]

@@ -1,7 +1,9 @@
-import datetime, sqlite3
+import datetime, os, sqlite3
 import config
 
 databasePath:str = config.databasePath
+defaultLogRetentionDays:int = 90
+requiredTableNames:set[str] = {'price_logs', 'daily_closes', 'sent_alerts', 'last_posted_state'}
 priceLogsSchemaQuery:str = '''
 CREATE TABLE IF NOT EXISTS price_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -46,9 +48,23 @@ def GetConnection(targetDatabasePath:str = databasePath) -> sqlite3.Connection:
     return conn
 
 
+def HasAllRequiredTables(conn:sqlite3.Connection) -> bool:
+    tableQuery:str = '''SELECT name FROM sqlite_master WHERE type = 'table' '''
+    cursor:sqlite3.Cursor = conn.execute(tableQuery)
+    rows:list[sqlite3.Row] = cursor.fetchall()
+    existingNames:set[str] = set()
+    row:sqlite3.Row
+    for row in rows:
+        existingNames.add(str(row['name']))
+    return requiredTableNames.issubset(existingNames)
+
+
 def InitializeDatabase(targetDatabasePath:str = databasePath) -> None:
+    fileAlreadyExists:bool = os.path.exists(targetDatabasePath)
     conn:sqlite3.Connection = GetConnection(targetDatabasePath)
     try:
+        if fileAlreadyExists and HasAllRequiredTables(conn):
+            return
         with conn:
             conn.execute(priceLogsSchemaQuery)
             conn.execute(dailyClosesSchemaQuery)
@@ -69,8 +85,49 @@ def LogPrice(tradingDate:str, symbol:str, lastPrice:float, percentChange:float, 
         conn.close()
 
 
+def LogPriceIfChanged(tradingDate:str, symbol:str, lastPrice:float, percentChange:float, volume:int, loggedAt:str | None = None, targetDatabasePath:str = databasePath) -> bool:
+    selectQuery:str = 'SELECT trading_date, last_price, pct_change, volume FROM price_logs WHERE symbol = ? ORDER BY id DESC LIMIT 1'
+    conn:sqlite3.Connection = GetConnection(targetDatabasePath)
+    try:
+        cursor:sqlite3.Cursor = conn.execute(selectQuery, (symbol,))
+        latestRow:sqlite3.Row | None = cursor.fetchone()
+        if latestRow is not None:
+            sameDate:bool = str(latestRow['trading_date']) == tradingDate
+            samePrice:bool = round(float(latestRow['last_price']), 4) == round(lastPrice, 4)
+            sameVolume:bool = int(latestRow['volume']) == volume
+            if sameDate and samePrice and sameVolume:
+                return False
+        effectiveLoggedAt:str = loggedAt if loggedAt is not None else datetime.datetime.now(datetime.timezone.utc).isoformat()
+        insertQuery:str = 'INSERT INTO price_logs (logged_at, trading_date, symbol, last_price, pct_change, volume) VALUES (?, ?, ?, ?, ?, ?)'
+        with conn:
+            conn.execute(insertQuery, (effectiveLoggedAt, tradingDate, symbol, lastPrice, percentChange, volume))
+        return True
+    finally:
+        conn.close()
+
+
+def PruneOldPriceLogs(retentionDays:int = defaultLogRetentionDays, referenceTradingDate:str | None = None, targetDatabasePath:str = databasePath) -> int:
+    anchorDate:datetime.date = datetime.date.fromisoformat(referenceTradingDate) if referenceTradingDate is not None else datetime.datetime.now(datetime.timezone.utc).date()
+    cutoffDateText:str = (anchorDate - datetime.timedelta(days=retentionDays)).isoformat()
+    countQuery:str = 'SELECT COUNT(*) AS expired_count FROM price_logs WHERE trading_date < ?'
+    deleteQuery:str = 'DELETE FROM price_logs WHERE trading_date < ?'
+    conn:sqlite3.Connection = GetConnection(targetDatabasePath)
+    try:
+        cursor:sqlite3.Cursor = conn.execute(countQuery, (cutoffDateText,))
+        countRow:sqlite3.Row | None = cursor.fetchone()
+        expiredCount:int = int(countRow['expired_count']) if countRow is not None else 0
+        if expiredCount <= 0:
+            return 0
+        with conn:
+            conn.execute(deleteQuery, (cutoffDateText,))
+        return expiredCount
+    finally:
+        conn.close()
+
+
 def SaveDailyClose(tradingDate:str, symbol:str, closePrice:float, dailyPercentChange:float, targetDatabasePath:str = databasePath) -> None:
-    query:str = '''
+    checkQuery:str = 'SELECT close_price, daily_pct_change FROM daily_closes WHERE trading_date = ? AND symbol = ?'
+    upsertQuery:str = '''
     INSERT INTO daily_closes (trading_date, symbol, close_price, daily_pct_change)
     VALUES (?, ?, ?, ?)
     ON CONFLICT(trading_date, symbol) DO UPDATE SET
@@ -79,8 +136,15 @@ def SaveDailyClose(tradingDate:str, symbol:str, closePrice:float, dailyPercentCh
     '''
     conn:sqlite3.Connection = GetConnection(targetDatabasePath)
     try:
+        cursor:sqlite3.Cursor = conn.execute(checkQuery, (tradingDate, symbol))
+        existingRow:sqlite3.Row | None = cursor.fetchone()
+        if existingRow is not None:
+            priceMatches:bool = round(float(existingRow['close_price']), 4) == round(closePrice, 4)
+            changeMatches:bool = round(float(existingRow['daily_pct_change']), 4) == round(dailyPercentChange, 4)
+            if priceMatches and changeMatches:
+                return
         with conn:
-            conn.execute(query, (tradingDate, symbol, closePrice, dailyPercentChange))
+            conn.execute(upsertQuery, (tradingDate, symbol, closePrice, dailyPercentChange))
     finally:
         conn.close()
 
