@@ -1,8 +1,6 @@
 name: MSE Stock Monitor
 
 on:
-  schedule:
-    - cron: '14,44 3-7 * * 0-4'
   workflow_dispatch:
 
 permissions:

@@ -47,4 +47,4 @@ Automated Maldives Stock Exchange (`stockexchange.mv/insights`) tracker for all 
 
 ## GitHub Actions
 
-`.github/workflows/mse_bot.yml` runs automatically Sunday–Thursday (`cron: '14,44 3-7 * * 0-4'`) and supports manual `workflow_dispatch`. Add `DISCORD_BOT_TOKEN` and `GEMINI_API_KEY` under **Settings → Secrets and variables → Actions**. `mse_tracker.db` is only modified (and committed as `chore(db): update mse_tracker.db [skip ci]`) when prices, volumes, or sent-alert records actually change, with intraday `price_logs` automatically pruned after 90 days.
+`.github/workflows/mse_bot.yml` is triggered via `workflow_dispatch` (scheduled externally via `console.cron-job.org` Sunday–Thursday, or run manually from GitHub) rather than GitHub's native `schedule` trigger. Add `DISCORD_BOT_TOKEN` and `GEMINI_API_KEY` under **Settings → Secrets and variables → Actions**. `mse_tracker.db` is only modified (and committed as `chore(db): update mse_tracker.db ... [skip ci]`) when prices, volumes, or sent-alert records actually change, with intraday `price_logs` automatically pruned after 90 days.
