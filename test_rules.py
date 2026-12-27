@@ -181,6 +181,21 @@ def VerifyZeroVolumeGuardExhaustionGeminiAndPruning(testDatabasePath:str) -> Non
         raise AssertionError("Expected scraper failure alert to send once per day to MAIN and deduplicate repeats.")
 
 
+def VerifyCommitMessageFormatting(testDatabasePath:str) -> None:
+    capturedMessages:list[tuple[str, dict[str, object]]] = []
+
+    def CaptureSend(channelId:str, embedPayload:dict[str, object]) -> None:
+        capturedMessages.append((channelId, embedPayload))
+
+    sentMessagesLog:list[tuple[str, dict[str, object]]] = []
+    baseSnapshots:list[dict[str, float | str]] = BuildBaseSnapshots()
+    counts:dict[str, int] = main.ProcessMarketSnapshots(baseSnapshots, sampleTradingDate, False, CaptureSend, testDatabasePath, sentMessagesLog=sentMessagesLog)
+    runMoment = main.datetime.datetime(2026, 12, 24, 9, 14, 0, tzinfo=main.maldivesTimezone)
+    commitMessage:str = main.BuildCommitMessage(sampleTradingDate, runMoment, False, counts, sentMessagesLog, baseSnapshots)
+    if '9 company' not in commitMessage or '[#bml] BML — Market Update' not in commitMessage or '=== Discord Messages Sent ===' not in commitMessage:
+        raise AssertionError(f"Unexpected commit message formatting: {commitMessage}")
+
+
 def Main() -> None:
     temporaryFolder:str
     with tempfile.TemporaryDirectory() as temporaryFolder:
@@ -189,6 +204,8 @@ def Main() -> None:
         VerifyStoTierOneUnlockAndAlertDeduplication(firstDatabasePath)
         secondDatabasePath:str = os.path.join(temporaryFolder, 'test_mse_two.db')
         VerifyZeroVolumeGuardExhaustionGeminiAndPruning(secondDatabasePath)
+        thirdDatabasePath:str = os.path.join(temporaryFolder, 'test_mse_three.db')
+        VerifyCommitMessageFormatting(thirdDatabasePath)
     print("All rules, quiet DB, zero-volume guard, order book depth, Gemini history/model footer, and deduplication tests passed.")
 
 

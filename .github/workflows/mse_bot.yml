@@ -32,7 +32,7 @@ jobs:
         env:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python main.py
+        run: python main.py --commit-msg-file .git/MSE_COMMIT_MSG
 
       - name: Commit and push updated database
         run: |
@@ -42,7 +42,11 @@ jobs:
           git diff --cached --quiet || (
             git config user.name "github-actions[bot]" &&
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com" &&
-            git commit -m "chore(db): update mse_tracker.db [skip ci]" &&
+            if [ -s .git/MSE_COMMIT_MSG ]; then
+              git commit -F .git/MSE_COMMIT_MSG
+            else
+              git commit -m "chore(db): update mse_tracker.db [skip ci]"
+            fi &&
             git pull --rebase --autostash &&
             git push
           )
