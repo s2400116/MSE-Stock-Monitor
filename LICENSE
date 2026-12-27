@@ -1,21 +1,133 @@
-MIT License
+NightRaven Attribution License (v1.0)
 
 Copyright (c) 2026 NightRaven
+Original Repository: https://github.com/s2400116/mse-stock-monitor
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+All Rights Reserved, except as expressly granted below.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+==============================================================================
+1. OWNERSHIP & SCOPE
+==============================================================================
+All rights, title, and interest in and to this repository and all of its
+contents—including, without limitation, source code, scripts, algorithms,
+configuration templates, workflows, documentation, text, formatting, and any
+other associated files or materials (collectively, the "Work")—belong
+exclusively to NightRaven (the "Author").
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+No ownership rights or intellectual property rights are transferred under this
+License. You receive only a limited, revocable, non-exclusive license to use
+the Work subject to the conditions below.
+
+==============================================================================
+2. GRANT OF PERMISSION
+==============================================================================
+Subject to full and continuous compliance with every condition in this
+License, the Author grants you a free-of-charge, worldwide, non-exclusive
+permission to:
+
+  a) Use, run, and deploy the Work (for personal, educational, or other
+     lawful purposes).
+  b) Copy, fork, mirror, and redistribute the Work.
+  c) Modify, adapt, merge, and create derivative works based on the Work.
+
+==============================================================================
+3. MANDATORY CONDITIONS
+==============================================================================
+Any use, copy, fork, redistribution, public deployment, or derivative work
+must strictly comply with ALL of the following conditions at all times:
+
+  a) Mandatory Credit / Attribution
+     You must give clear, prominent, and visible credit to the Author
+     ("NightRaven") at all times wherever the Work or any substantial portion
+     or derivative of it is used, distributed, hosted, or presented. This
+     includes, without limitation:
+       - Source code repositories, forks, and mirrors (e.g., in README.md).
+       - Public deployments, bots, applications, websites, or services built
+         from or incorporating the Work (e.g., footer, about page, command,
+         or bot description).
+       - Documentation, blog posts, videos, showcases, or screenshots that
+         feature or rely on the Work.
+     Credit must include the Author's name ("NightRaven") and a direct link
+     to the original repository:
+       https://github.com/s2400116/mse-stock-monitor
+
+  b) Keep the LICENSE File in the Main Directory
+     You must retain this exact `LICENSE` file, complete and unmodified, in
+     the main (root) directory of every copy, fork, mirror, archive, package,
+     or derivative repository of the Work. You may not rename, delete, hide,
+     or obscure it.
+
+  c) Preserve Notices
+     You must retain all copyright notices, attribution lines, and references
+     to the Author and the original repository in all copies or substantial
+     portions of the Work.
+
+  d) Indicate Changes
+     If you modify the Work or create a derivative version, you must clearly
+     state what changes were made and make it clear that your version is a
+     modification of the original Work rather than the Author's official
+     release.
+
+  e) No Relicensing to Remove These Terms
+     You may not relicense the Work, or distribute copies or derivatives of
+     the Work under terms that remove, contradict, or weaken the ownership,
+     attribution, or notice requirements of this License.
+
+==============================================================================
+4. RESTRICTIONS
+==============================================================================
+Without prior written permission from the Author, you may NOT:
+
+  a) Claim, imply, or misrepresent that you are the original author or owner
+     of the Work.
+  b) Remove, alter, or obscure any copyright notice, attribution, or this
+     `LICENSE` file.
+  c) Use the Author's name ("NightRaven"), handle, branding, or repository
+     identity to endorse, promote, or imply affiliation with any derivative
+     work, product, or service.
+
+==============================================================================
+5. COMPLIANCE & TERMINATION
+==============================================================================
+Your rights under this License terminate automatically and without prior notice
+if you fail to comply with any term or condition of this License. Upon
+termination, you must cease all use, distribution, and hosting of the Work
+until you are brought back into full compliance or obtain written permission
+from the Author.
+
+Nothing in this License waives the Author's right to seek legal or platform
+remedies (including takedown requests) for violations.
+
+==============================================================================
+6. DISCLAIMER OF WARRANTY & NOT FINANCIAL ADVICE
+==============================================================================
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+FITNESS FOR A PARTICULAR PURPOSE, ACCURACY, AND NONINFRINGEMENT.
+
+The Work is a software tool for monitoring publicly available market data and
+does NOT constitute financial, investment, legal, or trading advice. Use it
+at your own risk.
+
+==============================================================================
+7. LIMITATION OF LIABILITY
+==============================================================================
+IN NO EVENT SHALL THE AUTHOR OR COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM,
+DAMAGES, FINANCIAL LOSSES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THE
+WORK OR THE USE OF OR OTHER DEALINGS IN THE WORK.
+
+==============================================================================
+8. SEVERABILITY & ENTIRE AGREEMENT
+==============================================================================
+If any provision of this License is held to be invalid or unenforceable, the
+remaining provisions shall continue in full force and effect. This License
+constitutes the entire agreement regarding the use of the Work unless
+superseded by a separate written agreement signed by the Author.
+
+==============================================================================
+SUGGESTED ATTRIBUTION FORMAT
+==============================================================================
+  Based on "MSE Stock Monitor" by NightRaven
+  https://github.com/s2400116/mse-stock-monitor
+  Licensed under the NightRaven Attribution License (see LICENSE).

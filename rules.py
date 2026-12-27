@@ -1,4 +1,4 @@
-import math
+import json, math, re
 import config, database
 
 exhaustionGainThreshold:float = 1.09
@@ -8,15 +8,67 @@ endOfDayCompanyAlertKey:str = 'eod_company_post'
 dailySummarySymbol:str = 'ALL'
 dailySummaryAlertKey:str = 'daily_summary'
 geminiSummaryAlertKey:str = 'ai_daily_summary'
+monthlySuggestionAlertKey:str = 'ai_monthly_suggestion'
+endOfDaySuggestionAlertKey:str = 'ai_eod_suggestion'
+immediateSuggestionAlertKey:str = 'ai_immediate_action'
 scraperErrorAlertKey:str = 'scraper_layout_error'
 maximumEmbedDescriptionLength:int = 3900
 defaultTrendHistoryDays:int = 5
+monthlyTrendHistoryDays:int = 30
+monthlyTriggerMaxDay:int = 3
 embedColorPositive:int = 1483594
 embedColorNegative:int = 14427686
 embedColorNeutral:int = 2450411
 embedColorAlert:int = 14251782
 embedColorSummary:int = 5195493
 embedColorGeminiSummary:int = 9662683
+embedColorMonthlySuggestion:int = 3447003
+embedColorEndOfDaySuggestion:int = 15844367
+embedColorImmediateBuy:int = 3066993
+embedColorImmediateSell:int = 15158332
+
+riskLevelDefinitions:dict[int, tuple[str, str]] = {
+    1: (
+        "Minimal Risk",
+        "High liquidity (consistent daily volume), tight bid/ask spread, strong discount or clear locked-in profit, minimal downside; routine execution well within budget or already-unlocked ladder tier.",
+    ),
+    2: (
+        "Very Low Risk",
+        "Active recent volume and clear order-book depth, price well below baseline (for BUY) or safely above cost near a confirmed target (for SELL), low volatility over the past 5 days.",
+    ),
+    3: (
+        "Low Risk",
+        "Healthy trading activity with visible ask/bid quantities, modest favorable move vs baseline, limited fee drag impact, and stable recent closes without sharp reversals.",
+    ),
+    4: (
+        "Low-Moderate Risk",
+        "Decent fundamentals/trend from logged closes, but slightly thinner order-book depth, minor spread, or price sitting near baseline rather than at a deep discount.",
+    ),
+    5: (
+        "Moderate Risk",
+        "Balanced risk/reward: mixed recent closes, moderate spread or smaller bid/ask size, or entering after a modest run-up where the 2% fee requires a meaningful follow-through move.",
+    ),
+    6: (
+        "Moderate-High Risk",
+        "Elevated uncertainty: notable short-term volatility (multiple percent swings), thin liquidity where order may only partially fill, or acting close to the ±10% MSE band edge.",
+    ),
+    7: (
+        "Elevated Risk",
+        "Challenging setup: wide bid/ask spread, low share volume (under 20 shares), chasing upward momentum after a large daily move, or selling before a confirmed stall.",
+    ),
+    8: (
+        "High Risk",
+        "Very volatile or illiquid: sharp move (≥8% daily swing), very thin/one-sided order book (missing bid or ask), buying at a steep premium vs baseline, or holding/selling during momentum exhaustion.",
+    ),
+    9: (
+        "Very High Risk",
+        "Near-speculative: extreme volatility or consecutive stalled/down closes after a massive rally (+100%+), severe illiquidity, missing opposite-side order book quotes, or high slippage/reversal danger.",
+    ),
+    10: (
+        "Extreme Risk",
+        "Maximum risk: catching a falling knife or chasing a parabolic spike with near-zero liquidity, extreme gap vs baseline, stale/unconfirmed pricing, or high probability of immediate sharp loss or inability to exit.",
+    ),
+}
 
 
 def CalculateBuyPower(cashMvr:float, sharePrice:float, feeRate:float = 0.02) -> int:
@@ -419,5 +471,421 @@ def BuildGeminiSummaryEmbed(summaryText:str, tradingDate:str, modelUsed:str = co
         'description': cleanedSummary,
         'color': embedColorGeminiSummary,
         'footer': {'text': f"Trading Date: {tradingDate} • Powered by Google Gemini ({modelUsed})"},
+    }
+    return embedPayload
+
+
+def ClampRiskLevel(rawRiskLevel:object) -> int:
+    parsedValue:int = 5
+    if isinstance(rawRiskLevel, bool):
+        return parsedValue
+    if isinstance(rawRiskLevel, (int, float)):
+        parsedValue = int(round(float(rawRiskLevel)))
+    elif isinstance(rawRiskLevel, str):
+        digitMatch:re.Match[str] | None = re.search(r'\d+', rawRiskLevel)
+        if digitMatch is not None:
+            parsedValue = int(digitMatch.group(0))
+    return max(1, min(10, parsedValue))
+
+
+def FormatRiskBadge(rawRiskLevel:object) -> str:
+    levelNumber:int = ClampRiskLevel(rawRiskLevel)
+    levelLabel:str = riskLevelDefinitions[levelNumber][0]
+    chiliMeter:str = '🌶️' * levelNumber
+    return f"{chiliMeter} ({levelNumber}/10 — {levelLabel})"
+
+
+def BuildRiskScaleInstructions() -> str:
+    rubricLines:list[str] = [
+        "RISK LEVEL RUBRIC (STRICTLY choose ONE integer from 1 to 10 measuring how risky it is to heed this suggestion):",
+    ]
+    levelNumber:int
+    for levelNumber in range(1, 11):
+        levelLabel:str
+        levelDescription:str
+        levelLabel, levelDescription = riskLevelDefinitions[levelNumber]
+        chiliMeter:str = '🌶️' * levelNumber
+        rubricLines.append(f"- {levelNumber} {chiliMeter} ({levelLabel}): {levelDescription}")
+    rubricLines.append(
+        "Calibration rules: Vol 0 (stale price) automatically adds +2 risk (never below 6 if suggesting a live trade). "
+        "Missing Bid (for SELL) or missing Ask (for BUY) adds +2 risk. "
+        "A daily move with |pctChange| >= 8% adds +1 risk. "
+        "Always report riskLevel as an integer 1..10 matching the definitions above."
+    )
+    return '\n'.join(rubricLines)
+
+
+def ParseAiSuggestionJson(rawResponseText:str) -> dict[str, object] | None:
+    cleanedText:str = rawResponseText.strip()
+    if cleanedText == '':
+        return None
+    fencedMatch:re.Match[str] | None = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', cleanedText, flags=re.DOTALL | re.IGNORECASE)
+    jsonCandidate:str = fencedMatch.group(1) if fencedMatch is not None else cleanedText
+    if not jsonCandidate.startswith('{'):
+        braceStart:int = jsonCandidate.find('{')
+        braceEnd:int = jsonCandidate.rfind('}')
+        if braceStart == -1 or braceEnd <= braceStart:
+            return None
+        jsonCandidate = jsonCandidate[braceStart:braceEnd + 1]
+    try:
+        parsedPayload:object = json.loads(jsonCandidate)
+    except ValueError:
+        return None
+    if not isinstance(parsedPayload, dict):
+        return None
+    return parsedPayload
+
+
+def GetMonthAnchorDate(tradingDate:str) -> str:
+    return f"{tradingDate[:7]}-01"
+
+
+def ShouldSendMonthlySuggestion(tradingDate:str, forceMonthly:bool = False, targetDatabasePath:str = database.databasePath) -> bool:
+    if forceMonthly:
+        return True
+    dayOfMonth:int = int(tradingDate[8:10])
+    if dayOfMonth > monthlyTriggerMaxDay:
+        return False
+    monthAnchorDate:str = GetMonthAnchorDate(tradingDate)
+    return not database.HasSentAlert(monthAnchorDate, dailySummarySymbol, monthlySuggestionAlertKey, targetDatabasePath)
+
+
+def ShouldSendEndOfDaySuggestion(tradingDate:str, isAfterClose:bool, forceEndOfDay:bool = False, targetDatabasePath:str = database.databasePath) -> bool:
+    if not isAfterClose and not forceEndOfDay:
+        return False
+    return not database.HasSentAlert(tradingDate, dailySummarySymbol, endOfDaySuggestionAlertKey, targetDatabasePath)
+
+
+def BuildMarketContextBlock(marketSnapshots:list[dict[str, float | str]], tradingDate:str, historyDays:int, targetDatabasePath:str = database.databasePath) -> tuple[str, str, str, float]:
+    marketLines:list[str] = []
+    portfolioLines:list[str] = []
+    watchlistLines:list[str] = []
+    totalPortfolioValue:float = 0.0
+    snapshotRow:dict[str, float | str]
+    for snapshotRow in marketSnapshots:
+        symbolText:str = str(snapshotRow['symbol'])
+        lastPrice:float = float(snapshotRow['lastPrice'])
+        percentChange:float = float(snapshotRow['pctChange'])
+        volumeCount:int = int(round(float(snapshotRow['volume'])))
+        bestBid:float = float(snapshotRow['bestBid'])
+        bestAsk:float = float(snapshotRow['bestAsk'])
+        bestBidQuantity:float = float(snapshotRow.get('bestBidQuantity', 0.0))
+        bestAskQuantity:float = float(snapshotRow.get('bestAskQuantity', 0.0))
+        orderBand:tuple[float, float] = CalculateOrderBand(lastPrice)
+        affordableShares:int = CalculateBuyPower(config.monthlyBudgetMvr, lastPrice, config.feeRate)
+        priorCloses:list[dict[str, str | float]] = FindRecentPriorCloses(symbolText, tradingDate, historyDays, targetDatabasePath)
+        historyNote:str = FormatRecentCloseHistory(priorCloses)
+        marketLines.append(
+            f"- {symbolText}: Last MVR {lastPrice:,.2f} ({FormatSignedPercent(percentChange)}), Vol {volumeCount:,}, "
+            f"Bid {FormatBidOrAsk(bestBid, bestBidQuantity)} / Ask {FormatBidOrAsk(bestAsk, bestAskQuantity)}, "
+            f"±10% Band MVR {orderBand[0]:,.2f}–{orderBand[1]:,.2f}, "
+            f"BuyPower(MVR {config.monthlyBudgetMvr:,.2f})={affordableShares} shares, {historyNote}"
+        )
+        stockSetting:dict[str, float] = config.stockConfigs.get(symbolText, {'baselinePrice': 0.0, 'ownedShares': 0.0})
+        baselinePrice:float = stockSetting['baselinePrice']
+        ownedShares:float = stockSetting['ownedShares']
+        if ownedShares > 0.0:
+            holdingValue:float = round(ownedShares * lastPrice, 2)
+            totalPortfolioValue = round(totalPortfolioValue + holdingValue, 2)
+            gainPercent:float = ((lastPrice - baselinePrice) / baselinePrice * 100.0) if baselinePrice > 0.0 else 0.0
+            tierTargetsText:str = BuildLadderGapText(lastPrice, baselinePrice, ownedShares).replace('\n', '; ')
+            portfolioLines.append(
+                f"- {symbolText}: OWNED {ownedShares:g} shares, Baseline MVR {baselinePrice:,.2f}, "
+                f"Current Value MVR {holdingValue:,.2f} ({gainPercent:+.2f}% vs baseline), Remaining Ladder: {tierTargetsText}"
+            )
+        else:
+            baselineDiffText:str = "no baseline"
+            if baselinePrice > 0.0:
+                baselineDeltaPercent:float = (lastPrice - baselinePrice) / baselinePrice * 100.0
+                baselineDiffText = f"Baseline MVR {baselinePrice:,.2f} ({baselineDeltaPercent:+.2f}% vs baseline)"
+            watchlistLines.append(f"- {symbolText}: NOT OWNED (0 shares), {baselineDiffText}, Affordable={affordableShares} shares")
+    joinedMarket:str = '\n'.join(marketLines)
+    joinedPortfolio:str = '\n'.join(portfolioLines) if len(portfolioLines) > 0 else "- None"
+    joinedWatchlist:str = '\n'.join(watchlistLines) if len(watchlistLines) > 0 else "- None"
+    return (joinedMarket, joinedPortfolio, joinedWatchlist, totalPortfolioValue)
+
+
+def BuildMonthlySuggestionPrompt(marketSnapshots:list[dict[str, float | str]], tradingDate:str, targetDatabasePath:str = database.databasePath) -> str:
+    joinedMarket:str
+    joinedPortfolio:str
+    joinedWatchlist:str
+    totalPortfolioValue:float
+    joinedMarket, joinedPortfolio, joinedWatchlist, totalPortfolioValue = BuildMarketContextBlock(marketSnapshots, tradingDate, monthlyTrendHistoryDays, targetDatabasePath)
+    riskRubricText:str = BuildRiskScaleInstructions()
+    monthLabel:str = tradingDate[:7]
+    promptText:str = (
+        f"You are an equity analyst covering the Maldives Stock Exchange (MSE) producing the END-OF-MONTH / START-OF-MONTH "
+        f"action plan for {monthLabel} (date: {tradingDate}).\n"
+        f"Exchange constraints: ±10% daily price band, {config.feeRate * 100.0:.0f}% brokerage fee, "
+        f"MVR {config.monthlyBudgetMvr:,.2f} monthly budget. Vol 0 means zero shares traded (stale price).\n"
+        f"Total portfolio market value: MVR {totalPortfolioValue:,.2f}.\n\n"
+        f"Market Snapshot & Up to 30-Day Close History:\n{joinedMarket}\n\n"
+        f"Owned Holdings & Sell Ladder (1.50x / 1.75x / 2.00x):\n{joinedPortfolio}\n\n"
+        f"Unowned Watchlist:\n{joinedWatchlist}\n\n"
+        f"{riskRubricText}\n\n"
+        f"Respond ONLY with valid JSON (no extra prose outside JSON):\n"
+        f'{{\n'
+        f'  "action": "SUGGEST",\n'
+        f'  "headline": "Short monthly theme",\n'
+        f'  "overallRiskLevel": 1,\n'
+        f'  "overallRiskReason": "One short sentence justifying the overall risk level",\n'
+        f'  "suggestions": [\n'
+        f'    {{\n'
+        f'      "action": "BUY | SELL | HOLD | WATCH",\n'
+        f'      "symbol": "TICKER",\n'
+        f'      "allocationOrShares": "e.g., 10 shares (~MVR 693.60 incl. 2% fee) or Hold 5 shares",\n'
+        f'      "riskLevel": 1,\n'
+        f'      "riskReason": "Short reason referencing liquidity/spread/trend",\n'
+        f'      "rationale": "Concise 1-2 sentence reasoning using ONLY provided numbers"\n'
+        f'    }}\n'
+        f'  ]\n'
+        f'}}\n'
+        f"Rules: Provide 2 to 4 concrete monthly suggestions. Never recommend SELL for a NOT OWNED ticker (0 shares)."
+    )
+    return promptText
+
+
+def BuildMonthlySuggestionEmbed(parsedPayload:dict[str, object], tradingDate:str, modelUsed:str = config.geminiModelName) -> dict[str, object]:
+    monthLabel:str = tradingDate[:7]
+    headlineText:str = str(parsedPayload.get('headline', f"Monthly Plan for {monthLabel}")).strip()
+    overallRiskBadge:str = FormatRiskBadge(parsedPayload.get('overallRiskLevel', 5))
+    overallRiskReason:str = str(parsedPayload.get('overallRiskReason', '')).strip()
+    descriptionLines:list[str] = [
+        f"**{headlineText}**",
+        f"**Overall Risk:** {overallRiskBadge}",
+    ]
+    if overallRiskReason != '':
+        descriptionLines.append(overallRiskReason)
+    embedFields:list[dict[str, object]] = []
+    suggestionsRaw:object = parsedPayload.get('suggestions')
+    if isinstance(suggestionsRaw, list):
+        suggestionItem:object
+        for suggestionItem in suggestionsRaw[:6]:
+            if isinstance(suggestionItem, dict):
+                actionWord:str = str(suggestionItem.get('action', 'WATCH')).strip().upper()
+                symbolText:str = str(suggestionItem.get('symbol', 'ALL')).strip().upper()
+                allocationText:str = str(suggestionItem.get('allocationOrShares', '')).strip()
+                itemRiskBadge:str = FormatRiskBadge(suggestionItem.get('riskLevel', 5))
+                itemRiskReason:str = str(suggestionItem.get('riskReason', '')).strip()
+                rationaleText:str = str(suggestionItem.get('rationale', '')).strip()
+                fieldLines:list[str] = []
+                if allocationText != '':
+                    fieldLines.append(f"**Plan:** {allocationText}")
+                fieldLines.append(f"**Risk:** {itemRiskBadge}")
+                if itemRiskReason != '':
+                    fieldLines.append(f"*Why this risk:* {itemRiskReason}")
+                if rationaleText != '':
+                    fieldLines.append(rationaleText)
+                embedFields.append({
+                    'name': f"{actionWord} — {symbolText}",
+                    'value': '\n'.join(fieldLines)[:1024],
+                    'inline': False,
+                })
+    descriptionText:str = '\n'.join(descriptionLines)
+    if len(descriptionText) > maximumEmbedDescriptionLength:
+        descriptionText = f"{descriptionText[:maximumEmbedDescriptionLength - 3]}..."
+    embedPayload:dict[str, object] = {
+        'title': f"MSE Monthly Suggestions — {monthLabel}",
+        'description': descriptionText,
+        'color': embedColorMonthlySuggestion,
+        'fields': embedFields,
+        'footer': {'text': f"Date: {tradingDate} • Powered by Google Gemini ({modelUsed}) • Not financial advice"},
+    }
+    return embedPayload
+
+
+def BuildEndOfDaySuggestionPrompt(marketSnapshots:list[dict[str, float | str]], tradingDate:str, targetDatabasePath:str = database.databasePath) -> str:
+    joinedMarket:str
+    joinedPortfolio:str
+    joinedWatchlist:str
+    totalPortfolioValue:float
+    joinedMarket, joinedPortfolio, joinedWatchlist, totalPortfolioValue = BuildMarketContextBlock(marketSnapshots, tradingDate, defaultTrendHistoryDays, targetDatabasePath)
+    riskRubricText:str = BuildRiskScaleInstructions()
+    promptText:str = (
+        f"You are an equity analyst covering the Maldives Stock Exchange (MSE) deciding whether there is an actionable "
+        f"END-OF-DAY suggestion after market close on {tradingDate}.\n"
+        f"Exchange constraints: ±10% daily price band, {config.feeRate * 100.0:.0f}% brokerage fee, "
+        f"MVR {config.monthlyBudgetMvr:,.2f} monthly budget. Vol 0 means zero shares traded today (stale price).\n"
+        f"Total portfolio market value: MVR {totalPortfolioValue:,.2f}.\n\n"
+        f"Market Snapshot & Recent 5-Day Close History:\n{joinedMarket}\n\n"
+        f"Owned Holdings & Sell Ladder (1.50x / 1.75x / 2.00x):\n{joinedPortfolio}\n\n"
+        f"Unowned Watchlist:\n{joinedWatchlist}\n\n"
+        f"{riskRubricText}\n\n"
+        f"IMPORTANT SKIP RULE:\n"
+        f"If there is NO genuinely worthwhile, high-signal action today (for example: flat/quiet market, stale Vol 0 data, "
+        f"no compelling edge after the 2% fee, or no clear buy/sell setup), you MUST return action \"SKIP\". "
+        f"When you return SKIP, NO message will be sent to the user.\n\n"
+        f"Respond ONLY with valid JSON (no extra prose outside JSON):\n"
+        f"If skipping:\n"
+        f'{{"action": "SKIP", "reason": "Brief reason why no suggestion is warranted today"}}\n\n'
+        f"If suggesting an action:\n"
+        f'{{\n'
+        f'  "action": "SUGGEST",\n'
+        f'  "headline": "Short headline",\n'
+        f'  "overallRiskLevel": 1,\n'
+        f'  "suggestions": [\n'
+        f'    {{\n'
+        f'      "action": "BUY | SELL | TRIM | WATCH",\n'
+        f'      "symbol": "TICKER",\n'
+        f'      "targetNote": "Price / quantity / order type note",\n'
+        f'      "riskLevel": 1,\n'
+        f'      "riskReason": "Short reason referencing liquidity/spread/trend",\n'
+        f'      "rationale": "Concise 1-2 sentence reasoning using ONLY provided numbers"\n'
+        f'    }}\n'
+        f'  ]\n'
+        f'}}\n'
+        f"Never recommend SELL or TRIM for a NOT OWNED ticker (0 shares)."
+    )
+    return promptText
+
+
+def BuildEndOfDaySuggestionEmbed(parsedPayload:dict[str, object], tradingDate:str, modelUsed:str = config.geminiModelName) -> dict[str, object]:
+    headlineText:str = str(parsedPayload.get('headline', f"End-of-Day Suggestion ({tradingDate})")).strip()
+    overallRiskBadge:str = FormatRiskBadge(parsedPayload.get('overallRiskLevel', 5))
+    descriptionText:str = f"**{headlineText}**\n**Overall Risk:** {overallRiskBadge}"
+    embedFields:list[dict[str, object]] = []
+    suggestionsRaw:object = parsedPayload.get('suggestions')
+    if isinstance(suggestionsRaw, list):
+        suggestionItem:object
+        for suggestionItem in suggestionsRaw[:5]:
+            if isinstance(suggestionItem, dict):
+                actionWord:str = str(suggestionItem.get('action', 'WATCH')).strip().upper()
+                symbolText:str = str(suggestionItem.get('symbol', 'ALL')).strip().upper()
+                targetNote:str = str(suggestionItem.get('targetNote', '')).strip()
+                itemRiskBadge:str = FormatRiskBadge(suggestionItem.get('riskLevel', 5))
+                itemRiskReason:str = str(suggestionItem.get('riskReason', '')).strip()
+                rationaleText:str = str(suggestionItem.get('rationale', '')).strip()
+                fieldLines:list[str] = []
+                if targetNote != '':
+                    fieldLines.append(f"**Order Note:** {targetNote}")
+                fieldLines.append(f"**Risk:** {itemRiskBadge}")
+                if itemRiskReason != '':
+                    fieldLines.append(f"*Why this risk:* {itemRiskReason}")
+                if rationaleText != '':
+                    fieldLines.append(rationaleText)
+                embedFields.append({
+                    'name': f"{actionWord} — {symbolText}",
+                    'value': '\n'.join(fieldLines)[:1024],
+                    'inline': False,
+                })
+    embedPayload:dict[str, object] = {
+        'title': f"MSE End-of-Day Suggestion — {tradingDate}",
+        'description': descriptionText[:maximumEmbedDescriptionLength],
+        'color': embedColorEndOfDaySuggestion,
+        'fields': embedFields,
+        'footer': {'text': f"Trading Date: {tradingDate} • Powered by Google Gemini ({modelUsed}) • Not financial advice"},
+    }
+    return embedPayload
+
+
+def IdentifyImmediateActionCandidates(marketSnapshots:list[dict[str, float | str]], immediateAlerts:list[dict[str, object]], tradingDate:str, targetDatabasePath:str = database.databasePath, forceImmediate:bool = False) -> list[dict[str, object]]:
+    alertedSymbols:dict[str, list[str]] = {}
+    alertItem:dict[str, object]
+    for alertItem in immediateAlerts:
+        alertSymbol:str = str(alertItem.get('symbol', '')).strip().upper()
+        alertKey:str = str(alertItem.get('alertKey', '')).strip()
+        if alertSymbol != '' and alertSymbol != dailySummarySymbol:
+            alertedSymbols.setdefault(alertSymbol, []).append(alertKey)
+    candidates:list[dict[str, object]] = []
+    snapshotRow:dict[str, float | str]
+    for snapshotRow in marketSnapshots:
+        symbolText:str = str(snapshotRow['symbol']).strip().upper()
+        volumeCount:int = int(round(float(snapshotRow['volume'])))
+        if not forceImmediate and volumeCount <= 0:
+            continue
+        percentChange:float = float(snapshotRow['pctChange'])
+        stockSetting:dict[str, float] = config.stockConfigs.get(symbolText, {'baselinePrice': 0.0, 'ownedShares': 0.0})
+        ownedShares:float = stockSetting['ownedShares']
+        reasonsList:list[str] = list(alertedSymbols.get(symbolText, []))
+        if len(reasonsList) == 0 and abs(percentChange) >= marketRadarThreshold and volumeCount > 0:
+            reasonsList.append('large_intraday_move')
+        if forceImmediate and len(reasonsList) == 0 and ownedShares > 0.0:
+            reasonsList.append('manual_check')
+        if len(reasonsList) == 0:
+            continue
+        if not forceImmediate and database.HasSentAlert(tradingDate, symbolText, immediateSuggestionAlertKey, targetDatabasePath):
+            continue
+        candidates.append({
+            'symbol': symbolText,
+            'snapshot': snapshotRow,
+            'ownedShares': ownedShares,
+            'baselinePrice': stockSetting['baselinePrice'],
+            'triggers': reasonsList,
+        })
+    return candidates
+
+
+def BuildImmediateSuggestionPrompt(candidateInfo:dict[str, object], tradingDate:str, targetDatabasePath:str = database.databasePath) -> str:
+    symbolText:str = str(candidateInfo['symbol'])
+    snapshotRaw:object = candidateInfo['snapshot']
+    snapshotRow:dict[str, float | str] = dict(snapshotRaw) if isinstance(snapshotRaw, dict) else {}
+    lastPrice:float = float(snapshotRow.get('lastPrice', 0.0))
+    percentChange:float = float(snapshotRow.get('pctChange', 0.0))
+    volumeCount:int = int(round(float(snapshotRow.get('volume', 0.0))))
+    bestBid:float = float(snapshotRow.get('bestBid', 0.0))
+    bestAsk:float = float(snapshotRow.get('bestAsk', 0.0))
+    bestBidQuantity:float = float(snapshotRow.get('bestBidQuantity', 0.0))
+    bestAskQuantity:float = float(snapshotRow.get('bestAskQuantity', 0.0))
+    ownedShares:float = float(str(candidateInfo.get('ownedShares', 0.0)))
+    baselinePrice:float = float(str(candidateInfo.get('baselinePrice', 0.0)))
+    triggersRaw:object = candidateInfo.get('triggers', [])
+    triggerText:str = ', '.join([str(item) for item in triggersRaw]) if isinstance(triggersRaw, list) else str(triggersRaw)
+    orderBand:tuple[float, float] = CalculateOrderBand(lastPrice)
+    affordableShares:int = CalculateBuyPower(config.monthlyBudgetMvr, lastPrice, config.feeRate)
+    priorCloses:list[dict[str, str | float]] = FindRecentPriorCloses(symbolText, tradingDate, defaultTrendHistoryDays, targetDatabasePath)
+    historyNote:str = FormatRecentCloseHistory(priorCloses)
+    ownershipText:str = f"OWNED ({ownedShares:g} shares, Baseline MVR {baselinePrice:,.2f})" if ownedShares > 0.0 else f"NOT OWNED (0 shares, Baseline MVR {baselinePrice:,.2f})"
+    ladderText:str = BuildLadderGapText(lastPrice, baselinePrice, ownedShares).replace('\n', '; ') if ownedShares > 0.0 else "N/A (not owned)"
+    allowedActionsText:str = "BUY, SELL, or SKIP" if ownedShares > 0.0 else "BUY or SKIP (DO NOT output SELL because user owns 0 shares)"
+    riskRubricText:str = BuildRiskScaleInstructions()
+    promptText:str = (
+        f"You are an urgent equity analyst covering the Maldives Stock Exchange (MSE) on {tradingDate}.\n"
+        f"An immediate market trigger fired for {symbolText}: {triggerText}.\n\n"
+        f"Ticker Snapshot:\n"
+        f"- Symbol: {symbolText}\n"
+        f"- Position: {ownershipText}\n"
+        f"- Last Price: MVR {lastPrice:,.2f} ({FormatSignedPercent(percentChange)})\n"
+        f"- Volume Today: {volumeCount:,} shares\n"
+        f"- Best Bid / Ask: {FormatBidOrAsk(bestBid, bestBidQuantity)} / {FormatBidOrAsk(bestAsk, bestAskQuantity)}\n"
+        f"- Active ±10% Order Band: MVR {orderBand[0]:,.2f} to MVR {orderBand[1]:,.2f}\n"
+        f"- Fee-adjusted Buy Power (MVR {config.monthlyBudgetMvr:,.2f}, {config.feeRate * 100.0:.0f}% fee): {affordableShares} shares\n"
+        f"- Remaining Sell Ladder: {ladderText}\n"
+        f"- History: {historyNote}\n\n"
+        f"{riskRubricText}\n\n"
+        f"Allowed actions for {symbolText}: {allowedActionsText}.\n"
+        f"If there is NO strong reason to BUY or SELL immediately right now, return SKIP (no message will be sent).\n\n"
+        f"Respond ONLY with valid JSON:\n"
+        f'{{\n'
+        f'  "action": "BUY | SELL | SKIP",\n'
+        f'  "symbol": "{symbolText}",\n'
+        f'  "urgency": "IMMEDIATE",\n'
+        f'  "orderSuggestion": "Exact suggested price/quantity/order type",\n'
+        f'  "riskLevel": 1,\n'
+        f'  "riskReason": "One crisp sentence explaining why this risk level applies",\n'
+        f'  "rationale": "1-2 sentences citing ONLY the provided numbers"\n'
+        f'}}'
+    )
+    return promptText
+
+
+def BuildImmediateSuggestionEmbed(parsedPayload:dict[str, object], symbolText:str, tradingDate:str, modelUsed:str = config.geminiModelName) -> dict[str, object]:
+    actionWord:str = str(parsedPayload.get('action', '')).strip().upper()
+    orderSuggestion:str = str(parsedPayload.get('orderSuggestion', '')).strip()
+    riskBadge:str = FormatRiskBadge(parsedPayload.get('riskLevel', 5))
+    riskReason:str = str(parsedPayload.get('riskReason', '')).strip()
+    rationaleText:str = str(parsedPayload.get('rationale', '')).strip()
+    embedColor:int = embedColorImmediateBuy if actionWord == 'BUY' else embedColorImmediateSell
+    titlePrefix:str = "BUY IMMEDIATELY" if actionWord == 'BUY' else "SELL IMMEDIATELY"
+    embedFields:list[dict[str, object]] = [
+        {'name': "Risk Level", 'value': f"{riskBadge}\n{riskReason}" if riskReason != '' else riskBadge, 'inline': False},
+    ]
+    if orderSuggestion != '':
+        embedFields.insert(0, {'name': "Suggested Order", 'value': orderSuggestion[:1024], 'inline': False})
+    embedPayload:dict[str, object] = {
+        'title': f"Immediate Action: {titlePrefix} — {symbolText}",
+        'description': rationaleText[:maximumEmbedDescriptionLength] if rationaleText != '' else f"Immediate {actionWord} signal for {symbolText}.",
+        'color': embedColor,
+        'fields': embedFields,
+        'footer': {'text': f"Trading Date: {tradingDate} • Powered by Google Gemini ({modelUsed}) • Not financial advice"},
     }
     return embedPayload

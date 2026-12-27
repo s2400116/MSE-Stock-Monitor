@@ -77,16 +77,22 @@ def BuildCommitMessage(tradingDate:str, currentMoment:datetime.datetime, isAfter
         summaryParts.append(f"{cycleCounts['companyPosts']} company")
     if cycleCounts.get('actionAlerts', 0) > 0:
         summaryParts.append(f"{cycleCounts['actionAlerts']} alert")
+    if cycleCounts.get('immediateSuggestion', 0) > 0:
+        summaryParts.append(f"{cycleCounts['immediateSuggestion']} imm-ai")
     if cycleCounts.get('dailySummary', 0) > 0:
         summaryParts.append("summary")
     if cycleCounts.get('aiSummary', 0) > 0:
         summaryParts.append("ai")
+    if cycleCounts.get('eodSuggestion', 0) > 0:
+        summaryParts.append("eod-ai")
+    if cycleCounts.get('monthlySuggestion', 0) > 0:
+        summaryParts.append("monthly-ai")
     summaryDetail:str = ', '.join(summaryParts) if len(summaryParts) > 0 else 'quiet sync'
     commitTitle:str = f"chore(db): update mse_tracker.db — {tradingDate} ({summaryDetail}) [skip ci]"
     marketPhase:str = 'After Close' if isAfterClose else 'Intraday'
     bodyLines:list[str] = [
         f"Run Time: {currentMoment.strftime('%Y-%m-%d %H:%M:%S')} MVT ({marketPhase})",
-        f"Counts: companyPosts={cycleCounts.get('companyPosts', 0)}, actionAlerts={cycleCounts.get('actionAlerts', 0)}, dailySummary={cycleCounts.get('dailySummary', 0)}, aiSummary={cycleCounts.get('aiSummary', 0)}",
+        f"Counts: companyPosts={cycleCounts.get('companyPosts', 0)}, actionAlerts={cycleCounts.get('actionAlerts', 0)}, immediateSuggestion={cycleCounts.get('immediateSuggestion', 0)}, dailySummary={cycleCounts.get('dailySummary', 0)}, aiSummary={cycleCounts.get('aiSummary', 0)}, eodSuggestion={cycleCounts.get('eodSuggestion', 0)}, monthlySuggestion={cycleCounts.get('monthlySuggestion', 0)}",
     ]
     if len(sentMessages) > 0:
         bodyLines.append("")
@@ -112,7 +118,24 @@ def BuildCommitMessage(tradingDate:str, currentMoment:datetime.datetime, isAfter
     return f"{commitTitle}\n\n" + '\n'.join(bodyLines) + '\n'
 
 
-def ProcessMarketSnapshots(marketSnapshots:list[dict[str, float | str]], tradingDate:str, isAfterClose:bool, sendEmbedCallback:collections.abc.Callable[[str, dict[str, object]], None] = notifier.SendChannelEmbed, targetDatabasePath:str = database.databasePath, generateSummaryCallback:collections.abc.Callable[[str], tuple[str, str] | str | None] = notifier.GenerateGeminiSummaryWithModel, forceGeminiSummary:bool = False, persistState:bool = True, forceDailySummary:bool = False, sentMessagesLog:list[tuple[str, dict[str, object]]] | None = None) -> dict[str, int]:
+def InvokeGeminiCallback(promptText:str, generateSummaryCallback:collections.abc.Callable[[str], tuple[str, str] | str | None], contextLabel:str) -> tuple[str, str]:
+    generationOutcome:tuple[str, str] | str | None = None
+    try:
+        generationOutcome = generateSummaryCallback(promptText)
+    except notifier.GeminiGenerationError as err:
+        print(f"Warning: {contextLabel} skipped due to error: {err}")
+        return ('', config.geminiModelName)
+    generatedText:str = ''
+    usedModelName:str = config.geminiModelName
+    if isinstance(generationOutcome, tuple):
+        generatedText = generationOutcome[0]
+        usedModelName = generationOutcome[1]
+    elif isinstance(generationOutcome, str):
+        generatedText = generationOutcome
+    return (generatedText, usedModelName)
+
+
+def ProcessMarketSnapshots(marketSnapshots:list[dict[str, float | str]], tradingDate:str, isAfterClose:bool, sendEmbedCallback:collections.abc.Callable[[str, dict[str, object]], None] = notifier.SendChannelEmbed, targetDatabasePath:str = database.databasePath, generateSummaryCallback:collections.abc.Callable[[str], tuple[str, str] | str | None] = notifier.GenerateGeminiSummaryWithModel, forceGeminiSummary:bool = False, persistState:bool = True, forceDailySummary:bool = False, sentMessagesLog:list[tuple[str, dict[str, object]]] | None = None, forceMonthlySuggestion:bool = False, forceEndOfDaySuggestion:bool = False, forceImmediateSuggestion:bool = False) -> dict[str, int]:
     database.InitializeDatabase(targetDatabasePath)
     snapshotRow:dict[str, float | str]
     if persistState:
@@ -148,6 +171,7 @@ def ProcessMarketSnapshots(marketSnapshots:list[dict[str, float | str]], trading
         sentCompanyPosts = sentCompanyPosts + 1
     sentActionAlerts:int = 0
     mainChannelId:str = config.channelIds['MAIN']
+    aiSuggestionsChannelId:str = config.channelIds['AI-SUGGESTIONS']
     alertItem:dict[str, object]
     for alertItem in immediateAlerts:
         alertSymbol:str = str(alertItem['symbol'])
@@ -159,6 +183,34 @@ def ProcessMarketSnapshots(marketSnapshots:list[dict[str, float | str]], trading
         if persistState:
             database.RecordSentAlert(tradingDate, alertSymbol, alertKey, targetDatabasePath)
         sentActionAlerts = sentActionAlerts + 1
+    sentImmediateSuggestions:int = 0
+    immediateCandidates:list[dict[str, object]] = rules.IdentifyImmediateActionCandidates(marketSnapshots, immediateAlerts, tradingDate, targetDatabasePath, forceImmediateSuggestion)
+    candidateInfo:dict[str, object]
+    for candidateInfo in immediateCandidates:
+        candidateSymbol:str = str(candidateInfo['symbol'])
+        candidateOwnedShares:float = float(str(candidateInfo.get('ownedShares', 0.0)))
+        immediatePrompt:str = rules.BuildImmediateSuggestionPrompt(candidateInfo, tradingDate, targetDatabasePath)
+        immediateText:str
+        immediateModel:str
+        immediateText, immediateModel = InvokeGeminiCallback(immediatePrompt, generateSummaryCallback, f"Immediate AI suggestion for {candidateSymbol}")
+        parsedImmediate:dict[str, object] | None = rules.ParseAiSuggestionJson(immediateText)
+        if parsedImmediate is not None:
+            decidedAction:str = str(parsedImmediate.get('action', 'SKIP')).strip().upper()
+            if decidedAction == 'SKIP':
+                if persistState:
+                    database.RecordSentAlert(tradingDate, candidateSymbol, rules.immediateSuggestionAlertKey, targetDatabasePath)
+            elif decidedAction == 'BUY' or (decidedAction == 'SELL' and candidateOwnedShares > 0.0):
+                immediateEmbed:dict[str, object] = rules.BuildImmediateSuggestionEmbed(parsedImmediate, candidateSymbol, tradingDate, immediateModel)
+                sendEmbedCallback(aiSuggestionsChannelId, immediateEmbed)
+                if sentMessagesLog is not None:
+                    sentMessagesLog.append(('#ai-suggestions', immediateEmbed))
+                if persistState:
+                    database.RecordSentAlert(tradingDate, candidateSymbol, rules.immediateSuggestionAlertKey, targetDatabasePath)
+                sentImmediateSuggestions = sentImmediateSuggestions + 1
+            elif decidedAction == 'SELL' and candidateOwnedShares <= 0.0:
+                print(f"Warning: Suppressed invalid SELL suggestion for unowned ticker {candidateSymbol}.")
+                if persistState:
+                    database.RecordSentAlert(tradingDate, candidateSymbol, rules.immediateSuggestionAlertKey, targetDatabasePath)
     sentDailySummaries:int = 0
     dailySummaryAction:dict[str, object] | None = rules.EvaluateDailySummary(marketSnapshots, tradingDate, isAfterClose, targetDatabasePath, forceDailySummary)
     if dailySummaryAction is not None:
@@ -172,18 +224,9 @@ def ProcessMarketSnapshots(marketSnapshots:list[dict[str, float | str]], trading
     sentGeminiSummaries:int = 0
     if rules.ShouldSendGeminiSummary(tradingDate, isAfterClose, forceGeminiSummary, targetDatabasePath):
         promptText:str = rules.BuildGeminiSummaryPrompt(marketSnapshots, tradingDate, targetDatabasePath)
-        generationOutcome:tuple[str, str] | str | None = None
-        try:
-            generationOutcome = generateSummaryCallback(promptText)
-        except notifier.GeminiGenerationError as err:
-            print(f"Warning: Gemini AI summary skipped due to error: {err}")
-        generatedSummary:str = ''
-        usedModelName:str = config.geminiModelName
-        if isinstance(generationOutcome, tuple):
-            generatedSummary = generationOutcome[0]
-            usedModelName = generationOutcome[1]
-        elif isinstance(generationOutcome, str):
-            generatedSummary = generationOutcome
+        generatedSummary:str
+        usedModelName:str
+        generatedSummary, usedModelName = InvokeGeminiCallback(promptText, generateSummaryCallback, "Gemini AI summary")
         if generatedSummary.strip() != '':
             geminiEmbed:dict[str, object] = rules.BuildGeminiSummaryEmbed(generatedSummary, tradingDate, usedModelName)
             sendEmbedCallback(mainChannelId, geminiEmbed)
@@ -192,11 +235,50 @@ def ProcessMarketSnapshots(marketSnapshots:list[dict[str, float | str]], trading
             if persistState:
                 database.RecordSentAlert(tradingDate, rules.dailySummarySymbol, rules.geminiSummaryAlertKey, targetDatabasePath)
             sentGeminiSummaries = 1
+    sentEndOfDaySuggestions:int = 0
+    if rules.ShouldSendEndOfDaySuggestion(tradingDate, isAfterClose, forceEndOfDaySuggestion, targetDatabasePath):
+        eodPrompt:str = rules.BuildEndOfDaySuggestionPrompt(marketSnapshots, tradingDate, targetDatabasePath)
+        eodText:str
+        eodModel:str
+        eodText, eodModel = InvokeGeminiCallback(eodPrompt, generateSummaryCallback, "Gemini End-of-Day suggestion")
+        parsedEod:dict[str, object] | None = rules.ParseAiSuggestionJson(eodText)
+        if parsedEod is not None:
+            eodAction:str = str(parsedEod.get('action', 'SKIP')).strip().upper()
+            if eodAction == 'SKIP':
+                if persistState:
+                    database.RecordSentAlert(tradingDate, rules.dailySummarySymbol, rules.endOfDaySuggestionAlertKey, targetDatabasePath)
+            elif eodAction == 'SUGGEST':
+                eodEmbed:dict[str, object] = rules.BuildEndOfDaySuggestionEmbed(parsedEod, tradingDate, eodModel)
+                sendEmbedCallback(aiSuggestionsChannelId, eodEmbed)
+                if sentMessagesLog is not None:
+                    sentMessagesLog.append(('#ai-suggestions', eodEmbed))
+                if persistState:
+                    database.RecordSentAlert(tradingDate, rules.dailySummarySymbol, rules.endOfDaySuggestionAlertKey, targetDatabasePath)
+                sentEndOfDaySuggestions = 1
+    sentMonthlySuggestions:int = 0
+    if rules.ShouldSendMonthlySuggestion(tradingDate, forceMonthlySuggestion, targetDatabasePath):
+        monthlyPrompt:str = rules.BuildMonthlySuggestionPrompt(marketSnapshots, tradingDate, targetDatabasePath)
+        monthlyText:str
+        monthlyModel:str
+        monthlyText, monthlyModel = InvokeGeminiCallback(monthlyPrompt, generateSummaryCallback, "Gemini Monthly suggestion")
+        parsedMonthly:dict[str, object] | None = rules.ParseAiSuggestionJson(monthlyText)
+        if parsedMonthly is not None and str(parsedMonthly.get('action', 'SUGGEST')).strip().upper() != 'SKIP':
+            monthlyEmbed:dict[str, object] = rules.BuildMonthlySuggestionEmbed(parsedMonthly, tradingDate, monthlyModel)
+            sendEmbedCallback(aiSuggestionsChannelId, monthlyEmbed)
+            if sentMessagesLog is not None:
+                sentMessagesLog.append(('#ai-suggestions', monthlyEmbed))
+            if persistState:
+                monthAnchorDate:str = rules.GetMonthAnchorDate(tradingDate)
+                database.RecordSentAlert(monthAnchorDate, rules.dailySummarySymbol, rules.monthlySuggestionAlertKey, targetDatabasePath)
+            sentMonthlySuggestions = 1
     cycleCounts:dict[str, int] = {
         'companyPosts': sentCompanyPosts,
         'actionAlerts': sentActionAlerts,
+        'immediateSuggestion': sentImmediateSuggestions,
         'dailySummary': sentDailySummaries,
         'aiSummary': sentGeminiSummaries,
+        'eodSuggestion': sentEndOfDaySuggestions,
+        'monthlySuggestion': sentMonthlySuggestions,
     }
     return cycleCounts
 
@@ -213,6 +295,9 @@ def Main() -> None:
     isDryRun:bool = '--dry-run' in sys.argv
     forceGeminiSummary:bool = '--ai-now' in sys.argv
     forceDailySummary:bool = '--summary-now' in sys.argv
+    forceMonthlySuggestion:bool = '--monthly-now' in sys.argv
+    forceEndOfDaySuggestion:bool = '--eod-suggestion-now' in sys.argv
+    forceImmediateSuggestion:bool = '--immediate-now' in sys.argv
     commitMessagePath:str | None = GetCommitMessageFileArg(sys.argv)
     currentMoment:datetime.datetime = GetCurrentMaldivesTime()
     tradingDate:str = currentMoment.strftime('%Y-%m-%d')
@@ -230,12 +315,12 @@ def Main() -> None:
                 f.write(f"chore(db): update mse_tracker.db — {tradingDate} (scraper error) [skip ci]\n\nRun Time: {currentMoment.strftime('%Y-%m-%d %H:%M:%S')} MVT\n{errorNote}\nError: {err}\n")
         sys.exit(1)
     sentMessagesLog:list[tuple[str, dict[str, object]]] = []
-    cycleCounts:dict[str, int] = ProcessMarketSnapshots(marketSnapshots, tradingDate, isAfterClose, activeSender, config.databasePath, notifier.GenerateGeminiSummaryWithModel, forceGeminiSummary, not isDryRun, forceDailySummary, sentMessagesLog)
+    cycleCounts:dict[str, int] = ProcessMarketSnapshots(marketSnapshots, tradingDate, isAfterClose, activeSender, config.databasePath, notifier.GenerateGeminiSummaryWithModel, forceGeminiSummary, not isDryRun, forceDailySummary, sentMessagesLog, forceMonthlySuggestion, forceEndOfDaySuggestion, forceImmediateSuggestion)
     if commitMessagePath is not None and not isDryRun:
         commitMessageText:str = BuildCommitMessage(tradingDate, currentMoment, isAfterClose, cycleCounts, sentMessagesLog, marketSnapshots)
         with open(commitMessagePath, 'w', encoding='utf-8') as f:
             f.write(commitMessageText)
-    print(f"Completed MSE monitor cycle for {tradingDate}: companyPosts={cycleCounts['companyPosts']}, actionAlerts={cycleCounts['actionAlerts']}, dailySummary={cycleCounts['dailySummary']}, aiSummary={cycleCounts['aiSummary']}")
+    print(f"Completed MSE monitor cycle for {tradingDate}: companyPosts={cycleCounts['companyPosts']}, actionAlerts={cycleCounts['actionAlerts']}, immediateSuggestion={cycleCounts['immediateSuggestion']}, dailySummary={cycleCounts['dailySummary']}, aiSummary={cycleCounts['aiSummary']}, eodSuggestion={cycleCounts['eodSuggestion']}, monthlySuggestion={cycleCounts['monthlySuggestion']}")
 
 
 if __name__ == '__main__':

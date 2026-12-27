@@ -12,6 +12,11 @@ Automated Maldives Stock Exchange (`stockexchange.mv/insights`) tracker for all 
     - All-market radar for `abs(pctChange) >= 8.0` with `volume > 0`.
     - Once-a-day scraper failure alert if `stockexchange.mv/insights` breaks layout.
   - **Daily Closing Summary & Gemini AI Summary**: Posted once per trading day (Sunday–Thursday) after `12:00 PM MVT`, including total portfolio value, 5-day close trends, and fee-adjusted (`2%`) share buying power for the `MVR 5,000.00` monthly budget.
+  - **AI Action Suggestions (with 10-Level 🌶️ Risk Meter)**:
+    - **Monthly Suggestions**: Posted on the 1st of each month (or first trading day of the month if the 1st falls on a weekend), using up to 30 days of close history.
+    - **End-of-Day Suggestion (with `SKIP`)**: Evaluated once after close; if Gemini returns `SKIP`, **no message is sent**.
+    - **Immediate Action Suggestion**: Evaluates live triggers (`volume > 0`) for urgent `BUY` or `SELL` (enforced: `SELL` only allowed if owned). Returns `SKIP` silently when no urgent action is warranted.
+    - **10-Level Risk Rubric**: Every suggestion carries a calibrated `1–10` risk rating (`🌶️` to `🌶️🌶️🌶️🌶️🌶️🌶️🌶️🌶️🌶️🌶️`) measuring how risky it is to heed the suggestion.
 
 ## Setup
 
@@ -41,6 +46,11 @@ Automated Maldives Stock Exchange (`stockexchange.mv/insights`) tracker for all 
 .venv/bin/python main.py --ai-now
 .venv/bin/python main.py --dry-run --ai-now
 
+# Force Monthly, End-of-Day, or Immediate AI suggestions (dry-run safe)
+.venv/bin/python main.py --dry-run --monthly-now
+.venv/bin/python main.py --dry-run --eod-suggestion-now
+.venv/bin/python main.py --dry-run --immediate-now
+
 # Run unit tests
 .venv/bin/python test_rules.py
 ```
@@ -48,3 +58,16 @@ Automated Maldives Stock Exchange (`stockexchange.mv/insights`) tracker for all 
 ## GitHub Actions
 
 `.github/workflows/mse_bot.yml` is triggered via `workflow_dispatch` (scheduled externally via `console.cron-job.org` Sunday–Thursday, or run manually from GitHub) rather than GitHub's native `schedule` trigger. Add `DISCORD_BOT_TOKEN` and `GEMINI_API_KEY` under **Settings → Secrets and variables → Actions**. `mse_tracker.db` is only modified (and committed as `chore(db): update mse_tracker.db ... [skip ci]`) when prices, volumes, or sent-alert records actually change, with intraday `price_logs` automatically pruned after 90 days.
+
+## License & Attribution
+
+Copyright (c) 2026 **NightRaven**. All rights reserved except as granted in [LICENSE](LICENSE).
+
+You are free to use, modify, fork, and redistribute this project **provided that**:
+- You **credit NightRaven at all times** with a link to `https://github.com/s2400116/mse-stock-monitor` (in repositories, public deployments, docs, and derivatives).
+- You **keep the unmodified `LICENSE` file in the main (root) directory**.
+- You preserve all copyright notices and clearly indicate any modifications.
+- You do not claim original authorship or imply endorsement by the author.
+
+Suggested attribution:
+> Based on **MSE Stock Monitor** by NightRaven — https://github.com/s2400116/mse-stock-monitor

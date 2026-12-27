@@ -25,6 +25,7 @@ stockConfigs:dict[str, dict[str, float]] = {
 }
 channelIds:dict[str, str] = {
     'MAIN': '1585545142280913067',
+    'AI-SUGGESTIONS': '1586679983261098005',
     'STO': '1585545299513053256',
     'BML': '1585545375635218473',
     'MIB': '1585545401291907132',

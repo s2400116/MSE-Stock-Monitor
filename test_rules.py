@@ -138,14 +138,14 @@ def VerifyZeroVolumeGuardExhaustionGeminiAndPruning(testDatabasePath:str) -> Non
         conn.close()
 
     def FakeNoKeyGenerator(promptText:str) -> tuple[str, str] | None:
-        if '2026-12-22: MVR 5,100.00' not in promptText or '2026-12-23: MVR 5,216.00' not in promptText:
+        if 'Market Pulse' in promptText and ('2026-12-22: MVR 5,100.00' not in promptText or '2026-12-23: MVR 5,216.00' not in promptText):
             raise AssertionError(f"Expected multi-day prior close history in Gemini prompt: {promptText}")
         return None
 
     def FakeGeminiGenerator(promptText:str) -> tuple[str, str] | None:
-        if 'Market Pulse' not in promptText:
-            raise AssertionError("Expected structured section instructions in Gemini prompt.")
-        return ("**Market Pulse**\nATM led gains while BML led share volume.", 'gemini-3.5-flash-lite')
+        if 'Market Pulse' in promptText:
+            return ("**Market Pulse**\nATM led gains while BML led share volume.", 'gemini-3.5-flash-lite')
+        return None
 
     def FailingGeminiGenerator(promptText:str) -> tuple[str, str] | None:
         if promptText == '':
@@ -196,6 +196,109 @@ def VerifyCommitMessageFormatting(testDatabasePath:str) -> None:
         raise AssertionError(f"Unexpected commit message formatting: {commitMessage}")
 
 
+def VerifyRiskScaleAndAiSuggestions(testDatabasePath:str) -> None:
+    levelNumber:int
+    for levelNumber in range(1, 11):
+        badgeText:str = rules.FormatRiskBadge(levelNumber)
+        if badgeText.count('🌶️') != levelNumber or f"({levelNumber}/10" not in badgeText:
+            raise AssertionError(f"Unexpected risk badge for level {levelNumber}: {badgeText}")
+    if rules.FormatRiskBadge(0).count('🌶️') != 1 or rules.FormatRiskBadge(99).count('🌶️') != 10:
+        raise AssertionError("Expected FormatRiskBadge to clamp values outside 1..10.")
+    rubricText:str = rules.BuildRiskScaleInstructions()
+    for levelNumber in range(1, 11):
+        if f"- {levelNumber} {'🌶️' * levelNumber}" not in rubricText:
+            raise AssertionError(f"Missing risk level {levelNumber} definition in rubric text.")
+
+    capturedMessages:list[tuple[str, dict[str, object]]] = []
+
+    def CaptureSend(channelId:str, embedPayload:dict[str, object]) -> None:
+        capturedMessages.append((channelId, embedPayload))
+
+    def SkipEverySuggestionGenerator(promptText:str) -> tuple[str, str]:
+        if 'END-OF-DAY suggestion' in promptText:
+            return ('{"action": "SKIP", "reason": "Quiet session after 2% fee."}', 'gemini-test')
+        if 'urgent equity analyst' in promptText:
+            return ('{"action": "SKIP", "symbol": "ATM", "reason": "Too thin."}', 'gemini-test')
+        return ('', 'gemini-test')
+
+    baseSnapshots:list[dict[str, float | str]] = BuildBaseSnapshots()
+    skipCounts:dict[str, int] = main.ProcessMarketSnapshots(baseSnapshots, sampleTradingDate, True, CaptureSend, testDatabasePath, SkipEverySuggestionGenerator)
+    if skipCounts['eodSuggestion'] != 0 or skipCounts['monthlySuggestion'] != 0 or skipCounts['immediateSuggestion'] != 0:
+        raise AssertionError(f"Expected 0 suggestion embeds when AI skips and not 1st of month, got: {skipCounts}")
+    if not database.HasSentAlert(sampleTradingDate, 'ALL', rules.endOfDaySuggestionAlertKey, testDatabasePath):
+        raise AssertionError("Expected eod suggestion SKIP decision to be deduplicated in sent_alerts.")
+    if any('Suggestion' in str(embed.get('title', '')) for _, embed in capturedMessages):
+        raise AssertionError(f"Expected NO suggestion message sent when AI returns SKIP, got: {capturedMessages}")
+
+    def ActiveSuggestionGenerator(promptText:str) -> tuple[str, str]:
+        if 'END-OF-MONTH / START-OF-MONTH' in promptText:
+            return (
+                '{"action": "SUGGEST", "headline": "Accumulate BML carefully", "overallRiskLevel": 4, '
+                '"overallRiskReason": "Active BML volume near baseline.", '
+                '"suggestions": [{"action": "BUY", "symbol": "BML", "allocationOrShares": "72 shares", '
+                '"riskLevel": 4, "riskReason": "Steady volume, thin bid.", "rationale": "Strong liquidity."}]}',
+                'gemini-test',
+            )
+        if 'END-OF-DAY suggestion' in promptText:
+            return (
+                '{"action": "SUGGEST", "headline": "Watch MTDC discount", "overallRiskLevel": 3, '
+                '"suggestions": [{"action": "BUY", "symbol": "MTDC", "targetNote": "Limit buy at ask", '
+                '"riskLevel": 3, "riskReason": "Modest spread.", "rationale": "Close to baseline."}]}',
+                'gemini-test',
+            )
+        if 'urgent equity analyst' in promptText and 'for STO:' in promptText:
+            return (
+                '{"action": "SELL", "symbol": "STO", "urgency": "IMMEDIATE", '
+                '"orderSuggestion": "Sell 2 shares at MVR 3,550.00", "riskLevel": 8, '
+                '"riskReason": "High volatility near band edge.", "rationale": "Unlocked Tier 1 target."}',
+                'gemini-test',
+            )
+        if 'urgent equity analyst' in promptText and 'for ATM:' in promptText:
+            return (
+                '{"action": "SELL", "symbol": "ATM", "urgency": "IMMEDIATE", '
+                '"orderSuggestion": "Invalid sell", "riskLevel": 10, '
+                '"riskReason": "Should be suppressed.", "rationale": "Not owned."}',
+                'gemini-test',
+            )
+        if 'urgent equity analyst' in promptText and 'for BML:' in promptText:
+            return (
+                '{"action": "BUY", "symbol": "BML", "urgency": "IMMEDIATE", '
+                '"orderSuggestion": "Buy 10 shares at MVR 68.00", "riskLevel": 5, '
+                '"riskReason": "Balanced liquidity.", "rationale": "High volume breakout."}',
+                'gemini-test',
+            )
+        return ('', 'gemini-test')
+
+    capturedMessages.clear()
+    firstOfMonthDate:str = '2027-01-01'
+    monthlySnapshots:list[dict[str, float | str]] = UpdateSnapshotRow(baseSnapshots, 'STO', 3550.00, 6.50, 10.0)
+    monthlySnapshots = UpdateSnapshotRow(monthlySnapshots, 'ATM', 93.29, 12.00, 5.0)
+    monthlySnapshots = UpdateSnapshotRow(monthlySnapshots, 'BML', 68.00, 9.00, 2500.0)
+    monthCounts:dict[str, int] = main.ProcessMarketSnapshots(monthlySnapshots, firstOfMonthDate, True, CaptureSend, testDatabasePath, ActiveSuggestionGenerator)
+    if monthCounts['monthlySuggestion'] != 1 or monthCounts['eodSuggestion'] != 1 or monthCounts['immediateSuggestion'] != 2:
+        raise AssertionError(f"Expected 1 monthly, 1 EOD, and 2 valid immediate (STO SELL + BML BUY, ATM SELL suppressed), got: {monthCounts}")
+    allTitles:str = ' | '.join([str(embed.get('title', '')) for _, embed in capturedMessages])
+    allDumps:str = str(capturedMessages)
+    if 'MSE Monthly Suggestions — 2027-01' not in allTitles or 'MSE End-of-Day Suggestion — 2027-01-01' not in allTitles:
+        raise AssertionError(f"Missing expected monthly/EOD suggestion embeds: {allTitles}")
+    if 'SELL IMMEDIATELY — STO' not in allTitles or 'BUY IMMEDIATELY — BML' not in allTitles or 'SELL IMMEDIATELY — ATM' in allTitles:
+        raise AssertionError(f"Unexpected immediate action embeds: {allTitles}")
+    if '🌶️🌶️🌶️🌶️🌶️🌶️🌶️🌶️ (8/10 — High Risk)' not in allDumps or '🌶️🌶️🌶️ (3/10 — Low Risk)' not in allDumps:
+        raise AssertionError(f"Missing formatted chili risk badges in suggestion embeds: {allDumps}")
+    suggestionChannels:set[str] = {
+        channelId for channelId, embed in capturedMessages
+        if 'Suggestions' in str(embed.get('title', '')) or 'Suggestion' in str(embed.get('title', '')) or 'Immediate Action:' in str(embed.get('title', ''))
+    }
+    if suggestionChannels != {config.channelIds['AI-SUGGESTIONS']}:
+        raise AssertionError(f"Expected all AI suggestions routed to AI-SUGGESTIONS ({config.channelIds['AI-SUGGESTIONS']}), got: {suggestionChannels}")
+
+    capturedMessages.clear()
+    secondOfMonthDate:str = '2027-01-02'
+    repeatMonthCounts:dict[str, int] = main.ProcessMarketSnapshots(baseSnapshots, secondOfMonthDate, False, CaptureSend, testDatabasePath, ActiveSuggestionGenerator)
+    if repeatMonthCounts['monthlySuggestion'] != 0:
+        raise AssertionError(f"Expected monthly suggestion deduplicated for 2027-01, got: {repeatMonthCounts}")
+
+
 def Main() -> None:
     temporaryFolder:str
     with tempfile.TemporaryDirectory() as temporaryFolder:
@@ -206,7 +309,9 @@ def Main() -> None:
         VerifyZeroVolumeGuardExhaustionGeminiAndPruning(secondDatabasePath)
         thirdDatabasePath:str = os.path.join(temporaryFolder, 'test_mse_three.db')
         VerifyCommitMessageFormatting(thirdDatabasePath)
-    print("All rules, quiet DB, zero-volume guard, order book depth, Gemini history/model footer, and deduplication tests passed.")
+        fourthDatabasePath:str = os.path.join(temporaryFolder, 'test_mse_four.db')
+        VerifyRiskScaleAndAiSuggestions(fourthDatabasePath)
+    print("All rules, quiet DB, zero-volume guard, order book depth, Gemini history/model footer, risk scale, AI suggestions, and deduplication tests passed.")
 
 
 if __name__ == '__main__':
